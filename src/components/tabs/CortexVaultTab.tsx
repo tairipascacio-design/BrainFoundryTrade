@@ -3,8 +3,9 @@ import { RefreshCw, Trash2, Upload } from 'lucide-react';
 import { parseCorpusDocument } from '../../core/corpusSeed.ts';
 import {
   drainRelayTelemetry,
-  fetchReadOnlyHyperliquidFills,
+  fetchHyperliquidUserFills,
   ingestAndPersistForensicFills,
+  parseCsvFills,
   parseJsonlOrJsonFills,
 } from '../../core/cortexForensic.ts';
 import type {
@@ -23,6 +24,7 @@ interface CortexVaultTabProps {
   quarantineRecords: QuarantineRecord[];
   corpusDocs: CorpusEntry[];
   fleetBots: FleetBotDestination[];
+  masterAddress: string;
   relaySettings: RelaySettings | null;
   lastForensic: ForensicAuditSummary | null;
   onRefreshData: () => Promise<void>;
@@ -45,6 +47,7 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
   quarantineRecords,
   corpusDocs,
   fleetBots,
+  masterAddress,
   relaySettings,
   lastForensic,
   onRefreshData,
@@ -93,12 +96,20 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
   }, [fleetFills, lastForensic]);
 
   const handleSyncHyperliquid = async () => {
-    const targets = walletInput.trim()
-      ? [walletInput.trim()]
-      : fleetBots.map((b) => b.walletAddress).filter((w) => /^0x[a-fA-F0-9]{40}$/.test(w));
+    const fallbackTargets = [
+      ...(masterAddress ? [masterAddress] : []),
+      ...fleetBots.map((b) => b.walletAddress),
+    ].filter((w) => /^0x[a-fA-F0-9]{40}$/.test(w));
 
-    if (targets.length === 0) {
-      setStatusMsg({ ok: false, text: 'Ingresa una dirección pública 0x... o da de alta bots en 06-FleetDistro.' });
+    const uniqueTargets = Array.from(
+      new Set(walletInput.trim() ? [walletInput.trim()] : fallbackTargets),
+    );
+
+    if (uniqueTargets.length === 0) {
+      setStatusMsg({
+        ok: false,
+        text: 'Ingresa una dirección pública 0x... o configura tu Master Address en 01-LiveRadar.',
+      });
       return;
     }
 
@@ -107,8 +118,8 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
       let acc = 0;
       let dedup = 0;
       let quar = 0;
-      for (const addr of targets) {
-        const res = await fetchReadOnlyHyperliquidFills(addr, 14);
+      for (const addr of uniqueTargets) {
+        const res = await fetchHyperliquidUserFills(addr);
         acc += res.accepted;
         dedup += res.deduplicated;
         quar += res.quarantined;
@@ -116,7 +127,7 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
       await onRefreshData();
       setStatusMsg({
         ok: true,
-        text: `Sincronización HL (${targets.length} dir.): ${acc} válidos · ${dedup} dedup · ${quar} cuarentena.`,
+        text: `Sincronización real HL (${uniqueTargets.length} dir.): ${acc} válidos · ${dedup} dedup · ${quar} cuarentena.`,
       });
     } catch (err) {
       setStatusMsg({ ok: false, text: err instanceof Error ? err.message : 'Fallo consultando Hyperliquid.' });
@@ -131,8 +142,9 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
     setBusy(true);
     try {
       const text = await file.text();
-      const raw = parseJsonlOrJsonFills(text);
-      const res = await ingestAndPersistForensicFills(raw, 'JSONL_IMPORT');
+      const isCsv = file.name.toLowerCase().endsWith('.csv');
+      const raw = isCsv ? parseCsvFills(text) : parseJsonlOrJsonFills(text);
+      const res = await ingestAndPersistForensicFills(raw, isCsv ? 'CSV_IMPORT' : 'JSONL_IMPORT');
       await onRefreshData();
       setStatusMsg({
         ok: true,
@@ -233,7 +245,7 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
             type="text"
             value={walletInput}
             onChange={(e) => setWalletInput(e.target.value)}
-            placeholder="Dirección pública 0x... (o vacío para usar bots de 06-FleetDistro)"
+            placeholder="Dirección pública 0x... (vacío para usar Master Address / Fleet)"
             className="flex-1 min-w-[240px] bg-[#04060A] border border-[#1C222B] rounded-[2px] px-3 py-2 text-xs font-mono text-slate-200 focus:outline-none focus:border-[#C8A24A]/70"
           />
           <button
@@ -248,7 +260,7 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
           <input
             ref={fillsInputRef}
             type="file"
-            accept=".jsonl,.json"
+            accept=".jsonl,.json,.csv"
             onChange={(e) => void handleImportJsonl(e)}
             className="hidden"
           />
@@ -259,7 +271,7 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs text-slate-200 bg-[#080A0D] border border-slate-700 rounded-md hover:bg-slate-800 cursor-pointer whitespace-nowrap"
           >
             <Upload className="w-3.5 h-3.5" />
-            Importar .jsonl / .json
+            Importar .json / .jsonl / .csv
           </button>
           <button
             type="button"

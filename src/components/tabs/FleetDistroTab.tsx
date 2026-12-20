@@ -250,7 +250,7 @@ await sdk.stageLatestFromRelay();`;
                 type="text"
                 value={botId}
                 onChange={(e) => setBotId(e.target.value)}
-                placeholder="botId (ej. ghost-01)"
+                placeholder="botId (ej. hl-main-01)"
                 className="bg-[#080A0D] border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200"
               />
               <input

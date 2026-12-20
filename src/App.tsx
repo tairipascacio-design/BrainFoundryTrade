@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Search } from 'lucide-react';
 import { LivingBrainCanvas } from './components/LivingBrainCanvas.tsx';
-import { NeuralBootHome, type BootTabTarget } from './components/NeuralBootHome.tsx';
 import {
   TacticalToasts,
   type TacticalToastItem,
@@ -25,14 +24,19 @@ import {
   QUICK_PERPS,
   TUG_WATERMARK,
 } from './core/constants.ts';
+import {
+  fetchHyperliquidClearinghouseState,
+  fetchHyperliquidUserFills,
+  isValidHyperliquidAddress,
+} from './core/cortexForensic.ts';
 import { GhostValidator } from './core/ghostValidator.ts';
 import { sealBrainPackage } from './core/releaseCrypto.ts';
-import { STRATEGY_REGISTRY } from './core/strategies/registry.ts';
 import type {
   AgentLogEntry,
   AgentStatus,
   BrainDecision,
   CandleInterval,
+  ClearinghouseStateSummary,
   CorpusEntry,
   CustomStrategyRule,
   FleetBotDestination,
@@ -50,6 +54,7 @@ import type {
 } from './core/types.ts';
 import {
   appendAgentLog,
+  clearMasterAddress,
   deleteCustomStrategy,
   getAgentLogs,
   getBrainRevisions,
@@ -59,10 +64,12 @@ import {
   getFleetFills,
   getQuarantineRecords,
   initFoundryDb,
+  loadMasterAddress,
   loadRelaySettings,
   pruneAgentLogs,
   putBrainRevision,
   putCustomStrategy,
+  saveMasterAddress,
   upsertCandles,
   upsertCounterExamples,
   upsertFundingHistory,
@@ -84,6 +91,15 @@ const TABS: readonly ConsoleTab[] = [
   '05-RedTeamAudit',
   '06-FleetDistro',
 ] as const;
+
+const TAB_LABELS: Record<ConsoleTab, string> = {
+  '01-GhostRadar': '01-LiveRadar',
+  '02-CortexVault': '02-CortexVault',
+  '03-MarketArchive': '03-MarketArchive',
+  '04-WarcoreFoundry': '04-WarcoreFoundry',
+  '05-RedTeamAudit': '05-RedTeamAudit',
+  '06-FleetDistro': '06-FleetDistro',
+};
 
 const CYCLE_PHASES = [
   { key: 'HARVEST', label: '1·HL' },
@@ -110,12 +126,10 @@ function agentBadgeStyle(state: OrchestratorAgentStatus['state']): string {
 }
 
 export default function App() {
-  const [showBootHome, setShowBootHome] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<ConsoleTab>('01-GhostRadar');
   const [selectedSymbol, setSelectedSymbol] = useState<string>('BTC');
   const [subscribedSymbols, setSubscribedSymbols] = useState<string[]>([...DEFAULT_SYMBOLS]);
   const [perpQuery, setPerpQuery] = useState<string>('');
-  const [tickSignal, setTickSignal] = useState<number>(0);
   const [toasts, setToasts] = useState<TacticalToastItem[]>([]);
 
   const [wsState, setWsState] = useState<'CONNECTING' | 'OPEN' | 'RECONNECTING' | 'CLOSED'>('CONNECTING');
@@ -138,6 +152,10 @@ export default function App() {
   const [agentLogs, setAgentLogs] = useState<AgentLogEntry[]>([]);
   const [lastForensic, setLastForensic] = useState<ForensicAuditSummary | null>(null);
   const [ghostSnap, setGhostSnap] = useState<GhostValidatorSnapshot | null>(null);
+  const [masterAddress, setMasterAddress] = useState<string>('');
+  const [clearinghouse, setClearinghouse] = useState<ClearinghouseStateSummary | null>(null);
+  const [accountBusy, setAccountBusy] = useState<boolean>(false);
+  const [accountStatus, setAccountStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
   const [cycleRunning, setCycleRunning] = useState(false);
   const [cycleProgress, setCycleProgress] = useState<{
@@ -227,14 +245,17 @@ export default function App() {
     }
   }, [showNotice]);
 
-  // Inicializar IndexedDB + revisión base + Ghost Validator + Orquestador 8 Agentes
+  // Inicializar IndexedDB + revisión base + observador real + Orquestador 8 Agentes
   useEffect(() => {
     let active = true;
     const boot = async () => {
       try {
         const baseline = buildBaselineBrainPackage(1);
         await initFoundryDb(baseline);
-        const storedRevs = await getBrainRevisions();
+        const [storedRevs, savedMaster] = await Promise.all([
+          getBrainRevisions(),
+          loadMasterAddress(),
+        ]);
         if (!active) return;
 
         const champion =
@@ -244,8 +265,11 @@ export default function App() {
         setRevisions(storedRevs);
         setBrainPkg(champion);
         setChallengerPkg(staging);
+        if (savedMaster) {
+          setMasterAddress(savedMaster);
+        }
 
-        const ghost = new GhostValidator(champion, staging ?? champion, 250, {
+        const ghost = new GhostValidator(champion, staging ?? champion, 0, {
           onCounterExampleLabeled: (ce) => {
             void upsertCounterExamples([ce]).catch(() => {});
           },
@@ -320,7 +344,6 @@ export default function App() {
 
           setSnapshots((prev) => ({ ...prev, ...nextSnaps }));
           setDecisions((prev) => ({ ...prev, ...nextDecs }));
-          setTickSignal((n) => (n + 1) % 1_000_000);
 
           const now = Date.now();
           if (ghost && now - lastGhostUiAt >= 250) {
@@ -329,10 +352,8 @@ export default function App() {
             setGhostSnap(gSnap);
             orchestratorRef.current?.updateExternalAgent(
               'AGENT-03',
-              gSnap.running ? 'OK' : 'IDLE',
-              gSnap.running
-                ? `Champion v${activeBrain.revision} · ${gSnap.counterExamplesCaptured} contra-ej.`
-                : 'Ghost Bot en pausa',
+              'OK',
+              `Champion v${activeBrain.revision} · ${gSnap.counterExamplesCaptured} obs. L2`,
             );
           }
           break;
@@ -424,19 +445,60 @@ export default function App() {
     setPerpQuery('');
   };
 
-  const handleToggleGhost = useCallback(() => {
-    const ghost = ghostRef.current;
-    if (!ghost) return;
-    const nextRunning = !ghost.getSnapshot().running;
-    ghost.setRunning(nextRunning);
-    setGhostSnap(ghost.getSnapshot());
-  }, []);
+  const handleSyncMasterAccount = useCallback(
+    async (rawAddress: string) => {
+      const clean = rawAddress.trim();
+      if (!isValidHyperliquidAddress(clean)) {
+        setAccountStatus({
+          ok: false,
+          text: 'Dirección pública inválida. Se requiere formato 0x + 40 caracteres hexadecimales.',
+        });
+        return;
+      }
 
-  const handleChangeLatency = useCallback((ms: number) => {
-    const ghost = ghostRef.current;
-    if (!ghost) return;
-    ghost.setLatencyMs(ms);
-    setGhostSnap(ghost.getSnapshot());
+      setAccountBusy(true);
+      setAccountStatus(null);
+      try {
+        await saveMasterAddress(clean);
+        setMasterAddress(clean);
+
+        const [fillsSummary, chState] = await Promise.all([
+          fetchHyperliquidUserFills(clean),
+          fetchHyperliquidClearinghouseState(clean),
+        ]);
+
+        setClearinghouse(chState);
+        setLastForensic(fillsSummary);
+        await refreshAllData();
+
+        const msg =
+          fillsSummary.accepted === 0
+            ? `Cuenta guardada (${clean.slice(0, 6)}…${clean.slice(-4)}): 0 trades reales y ${chState.positions.length} posición(es) abierta(s).`
+            : `Sincronización real OK: ${fillsSummary.accepted} trades reales, ${fillsSummary.deduplicated} dedup, ${chState.positions.length} posición(es) abierta(s).`;
+        setAccountStatus({ ok: true, text: msg });
+        pushToast('emerald', 'CUENTA REAL SINCRONIZADA', msg);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'No se pudo consultar https://api.hyperliquid.xyz/info.';
+        setAccountStatus({ ok: false, text: msg });
+        pushToast('crimson', 'ERROR HYPERLIQUID INFO', msg);
+      } finally {
+        setAccountBusy(false);
+      }
+    },
+    [pushToast, refreshAllData],
+  );
+
+  const handleClearMasterAddress = useCallback(async () => {
+    await clearMasterAddress();
+    setMasterAddress('');
+    setClearinghouse(null);
+    setAccountStatus({
+      ok: true,
+      text: 'Master Address eliminada de IndexedDB. Sin cuenta pública vinculada.',
+    });
   }, []);
 
   const handleRequestBackfill = useCallback(
@@ -660,45 +722,8 @@ export default function App() {
         ? 'RECONNECTING'
         : 'OFFLINE';
 
-  const handleEnterConsole = useCallback((tab?: BootTabTarget) => {
-    if (tab) setActiveTab(tab);
-    setShowBootHome(false);
-  }, []);
-
-  if (showBootHome) {
-    return (
-      <>
-        <NeuralBootHome
-          revision={brainPkg.revision}
-          wsConnected={wsState === 'OPEN'}
-          wsLabel={wsLabel}
-          regime={activeRegime}
-          conditionalProb={activeDecision?.conditionalProb ?? 0.55}
-          familyActivity={activeDecision?.familyBreakdown ?? []}
-          isCycleRunning={cycleRunning}
-          tickSignal={tickSignal}
-          strategyCount={STRATEGY_REGISTRY.length}
-          onEnterConsole={handleEnterConsole}
-          onRunCycle={() => void handleRunCircularCycle()}
-        />
-        <TacticalToasts items={toasts} onDismiss={dismissToast} />
-      </>
-    );
-  }
-
   return (
     <div className="relative min-h-screen bg-[#04060A] text-slate-100 flex flex-col overflow-x-hidden">
-      {/* Cerebro vivo ambiental (capa fija trasera a ~24 fps, opacity 0.08, 0 impacto en interacción) */}
-      <LivingBrainCanvas
-        mode="ambient"
-        regime={activeRegime}
-        conditionalProb={activeDecision?.conditionalProb ?? 0.55}
-        familyActivity={activeDecision?.familyBreakdown ?? []}
-        isCycleRunning={cycleRunning}
-        wsConnected={wsState === 'OPEN'}
-        tickSignal={tickSignal}
-      />
-
       {/* Tinte periférico ultra sutil por régimen activo */}
       <div
         aria-hidden="true"
@@ -727,19 +752,13 @@ export default function App() {
         }`}
       />
 
-      {/* ================= CABECERA GLOBAL COMPACTA Y FIJA ================= */}
-      <header className="sticky top-0 z-30 bg-[rgba(4,6,10,0.92)] backdrop-blur-[4px] border-b border-[#1C222B]">
-        {/* Fila superior: Marca (vuelve a Portada Neural) + watermark plano + WS + Revisión + Bus Óptico 8 Agentes + Botón Maestro */}
-        <div className="px-4 lg:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+      {/* ================= CABECERA SUPERIOR: MARCA + MARCA PLANA tug777 + ESTADO + CICLO ================= */}
+      <header className="relative z-30 bg-[rgba(4,6,10,0.92)]">
+        <div className="px-4 lg:px-6 pt-3 pb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <div className="flex items-center gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={() => setShowBootHome(true)}
-              title="Regresar a la portada neural sin reiniciar estado"
-              className="text-sm font-semibold tracking-[0.1em] text-slate-100 hover:text-[#38BDF8] transition-colors whitespace-nowrap cursor-pointer"
-            >
+            <h1 className="text-sm font-semibold tracking-[0.1em] text-slate-100 whitespace-nowrap">
               TUG777 BRAIN FOUNDRY
-            </button>
+            </h1>
             {/* Marca de agua fija grabada láser: texto plano sin caja, borde ni fondo */}
             <span className="text-[11px] font-mono tracking-[0.28em] opacity-30 text-slate-300 select-none">
               {TUG_WATERMARK}
@@ -769,7 +788,6 @@ export default function App() {
             className="relative flex items-center gap-1.5 py-0.5 overflow-x-auto max-w-full"
             aria-label="Bus óptico de los 8 Agentes"
           >
-            {/* Línea de enlace horizontal */}
             <div className="pointer-events-none absolute left-2 right-2 top-1/2 -translate-y-1/2 h-px bg-[#1C222B] overflow-hidden">
               {cycleRunning && (
                 <div className="w-1/3 h-full bg-gradient-to-r from-transparent via-[#C8A24A] to-transparent optical-bus-pulse" />
@@ -831,11 +849,22 @@ export default function App() {
             </div>
           </div>
         )}
+      </header>
 
-        {/* Fila inferior: Exactamente 6 pestañas limpias + selector rápido de par + buscador HL */}
-        <div className="px-4 lg:px-6 py-2 border-t border-[#1C222B] flex flex-wrap items-center justify-between gap-3 bg-[rgba(11,14,19,0.82)]">
-          <nav className="flex items-center gap-1 overflow-x-auto max-w-full" aria-label="Navegación principal">
-            {TABS.map((tab) => {
+      {/* ================= CEREBRO HOLOGRÁFICO VIVO (SIN BORDES NI RECUADROS) ================= */}
+      <div className="relative z-10 w-full h-[320px] md:h-[400px]">
+        <LivingBrainCanvas
+          regime={activeDecision?.regime}
+          conditionalProb={activeDecision?.conditionalProb}
+          isCycleRunning={cycleRunning}
+          className="h-full"
+        />
+      </div>
+
+      {/* ================= BARRA FIJA DE LAS 6 PESTAÑAS + SELECTOR RÁPIDO ================= */}
+      <div className="sticky top-0 z-30 px-4 lg:px-6 py-2 border-y border-[#1C222B] flex flex-wrap items-center justify-between gap-3 bg-[rgba(11,14,19,0.92)] backdrop-blur-[4px]">
+        <nav className="flex items-center gap-1 overflow-x-auto max-w-full" aria-label="Navegación principal">
+          {TABS.map((tab) => {
               const active = activeTab === tab;
               return (
                 <button
@@ -848,7 +877,7 @@ export default function App() {
                       : 'text-slate-400 border-transparent hover:text-slate-200'
                   }`}
                 >
-                  {tab}
+                  {TAB_LABELS[tab]}
                 </button>
               );
             })}
@@ -892,8 +921,7 @@ export default function App() {
               </datalist>
             </form>
           </div>
-        </div>
-      </header>
+      </div>
 
       {/* Notificación global discreta */}
       {globalNotice && (
@@ -923,9 +951,14 @@ export default function App() {
             snapshot={snapshots[selectedSymbol]}
             decision={decisions[selectedSymbol]}
             quantConfig={brainPkg.quantConfig}
-            ghostSnap={ghostSnap}
-            onToggleGhost={handleToggleGhost}
-            onChangeLatency={handleChangeLatency}
+            observerSnap={ghostSnap}
+            masterAddress={masterAddress}
+            clearinghouse={clearinghouse}
+            realFills={fleetFills}
+            accountBusy={accountBusy}
+            accountStatus={accountStatus}
+            onSyncMasterAccount={handleSyncMasterAccount}
+            onClearMasterAddress={handleClearMasterAddress}
           />
         )}
 
@@ -935,6 +968,7 @@ export default function App() {
             quarantineRecords={quarantineRecords}
             corpusDocs={corpusDocs}
             fleetBots={fleetBots}
+            masterAddress={masterAddress}
             relaySettings={relaySettings}
             lastForensic={lastForensic}
             onRefreshData={refreshAllData}

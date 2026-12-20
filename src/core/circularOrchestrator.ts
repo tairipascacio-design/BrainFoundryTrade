@@ -69,12 +69,12 @@ export class CircularOrchestrator {
       {
         agentId: 'AGENT-03',
         code: '03',
-        name: 'Ghost Bot Validator',
-        role: 'Evaluación paralela Champion vs Challenger en RAM',
+        name: 'Live Account & Market Observer',
+        role: 'Observación real L2 + ingesta userFills solo lectura',
         state: 'IDLE',
         lastRunAt: 0,
         lastDurationMs: 0,
-        detail: 'En espera de snapshots',
+        detail: 'En espera de snapshots reales',
       },
       {
         agentId: 'AGENT-04',
@@ -219,7 +219,7 @@ export class CircularOrchestrator {
         `Auditoría completada: ${forensic.accepted} fills, ${forensic.deduplicated} dedup, ${forensic.quarantined} en cuarentena.`,
       );
 
-      // Persistir contra-ejemplos nuevos del Ghost Bot en IndexedDB
+      // Persistir contra-ejemplos observados en el feed real de Hyperliquid
       const liveCe = ghostValidator.getLabeledCounterExamples();
       if (liveCe.length > 0) {
         await upsertCounterExamples(liveCe);
@@ -284,12 +284,10 @@ export class CircularOrchestrator {
         };
       }
 
-      // Paso 4: Calibración Integral Bayesiana (5 capas) previa al entrenador
-      const ghostTrades = ghostValidator.getAllClosedTrades();
+      // Paso 4: Calibración Integral Bayesiana estrictamente sobre datos reales
       const recalibratedWeights = recalibrateAllStrategies(
         currentChampion.strategyWeights,
         forensic,
-        ghostTrades,
         currentChampion.quantConfig,
       );
 
@@ -337,7 +335,7 @@ export class CircularOrchestrator {
         `NEXUS Ω dictaminó ${rt.verdict} para rev ${trainResult.candidateBrain.revision}: ${rt.notes.join(' | ')}`,
       );
 
-      // Paso 6: Agente 08 — Sellar paquete con SHA-256 + HMAC y cargar en Ghost Bot Challenger
+      // Paso 6: Agente 08 — Sellar paquete con SHA-256 + HMAC y cargar como Challenger en STAGING
       this.setAgent('AGENT-08', 'RUNNING', 'Sellando paquete criptográfico…');
       const t8 = performance.now();
       const sealed = await sealBrainPackage(trainResult.candidateBrain, hmacSecret);
@@ -347,14 +345,14 @@ export class CircularOrchestrator {
       this.setAgent(
         'AGENT-08',
         'OK',
-        `rev ${sealed.revision} sellada (${sealed.sha256.slice(0, 10)}…) · en Ghost Challenger`,
+        `rev ${sealed.revision} sellada (${sealed.sha256.slice(0, 10)}…) · en STAGING`,
         performance.now() - t8,
       );
       this.setAgent('AGENT-03', 'OK', `Champion v${currentChampion.revision} vs Challenger v${sealed.revision}`);
       await this.log(
         'AGENT-08',
         'INFO',
-        `Revisión v${sealed.revision} sellada y cargada como Challenger en Ghost Bot (estado STAGING).`,
+        `Revisión v${sealed.revision} sellada y cargada como Challenger (estado STAGING).`,
       );
 
       this.callbacks.onProgress?.('DONE', 100, `Ciclo completo: rev ${sealed.revision} (${rt.verdict})`);

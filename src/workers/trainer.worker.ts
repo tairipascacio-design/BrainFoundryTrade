@@ -73,7 +73,7 @@ function evaluateMetaOnSlice(
     const p = sigmoid(z);
     if (p < probThreshold) continue;
 
-    // Simulación estresada de múltiplo R neto
+    // Evaluación estresada de múltiplo R neto sobre datos reales
     const baseR = returnsR[i];
     const stressedR = clamp(
       baseR < 0 ? baseR * volScale - extraCostR : baseR * Math.min(1.15, volScale * 0.6 + 0.4) - extraCostR,

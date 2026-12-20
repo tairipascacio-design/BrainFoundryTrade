@@ -512,7 +512,7 @@ export interface ForensicFillRecord extends FleetFillRecord {
   pnlBps: number;
   netPnlUsdc: number;
   cancelled: boolean;
-  source: 'HYPERLIQUID_REST' | 'JSONL_IMPORT' | 'API_DRAIN';
+  source: 'HYPERLIQUID_REST' | 'JSONL_IMPORT' | 'CSV_IMPORT' | 'API_DRAIN';
 }
 
 export interface ForensicAuditSummary {
@@ -550,7 +550,7 @@ export interface CalibrationLayerInputs {
   historicalTrades: number;
   // Capa 2: Doctrina del Corpus (prior)
   corpusPriorWeight: number;
-  // Capa 3: Ghost Bot en vivo
+  // Capa 3: Observación reservada (desactivada en modo solo datos reales)
   ghostExpectancyR: number;
   ghostProfitFactor: number;
   ghostTrades: number;
@@ -677,12 +677,8 @@ export interface GhostSlotMetrics {
 
 export interface GhostValidatorSnapshot {
   running: boolean;
-  latencyMs: number;
-  makerFeeBps: number;
-  takerFeeBps: number;
   champion: GhostSlotMetrics;
   challenger: GhostSlotMetrics;
-  recentTrades: GhostSimulatedTrade[];
   counterExamplesCaptured: number;
   counterExamplesLabeled: number;
 }
@@ -792,3 +788,29 @@ export interface ArchiveSymbolStat {
   maxTime: number;
 }
 
+export interface HyperliquidPositionSummary {
+  coin: string;
+  size: number; // positive = long, negative = short
+  entryPx: number;
+  positionValue: number;
+  unrealizedPnl: number;
+  returnOnEquity: number;
+  liquidationPx: number | null;
+  leverage: number;
+  marginUsed: number;
+}
+
+export interface ClearinghouseStateSummary {
+  address: string;
+  accountValue: number;
+  totalMarginUsed: number;
+  totalNtlPos: number;
+  withdrawable: number;
+  positions: HyperliquidPositionSummary[];
+  fetchedAt: number;
+}
+
+export interface MasterAccountSettings {
+  address: string;
+  updatedAt: number;
+}

@@ -653,3 +653,34 @@ export async function clearBrainHeroImage(): Promise<void> {
   tx.objectStore('app_settings').delete(BRAIN_HERO_SETTING_KEY);
   await txDone(tx);
 }
+
+const MASTER_ADDRESS_SETTING_KEY = 'hl_master_address';
+
+export async function saveMasterAddress(address: string): Promise<void> {
+  const clean = address.trim();
+  const db = await openFoundryDb();
+  const tx = db.transaction('app_settings', 'readwrite');
+  tx.objectStore('app_settings').put({
+    key: MASTER_ADDRESS_SETTING_KEY,
+    value: { address: clean, updatedAt: Date.now() },
+  });
+  await txDone(tx);
+}
+
+export async function loadMasterAddress(): Promise<string> {
+  const db = await openFoundryDb();
+  const tx = db.transaction('app_settings', 'readonly');
+  const row = (await reqToPromise(tx.objectStore('app_settings').get(MASTER_ADDRESS_SETTING_KEY))) as
+    | { key: string; value?: { address?: string } }
+    | undefined;
+  await txDone(tx);
+  return typeof row?.value?.address === 'string' ? row.value.address.trim() : '';
+}
+
+export async function clearMasterAddress(): Promise<void> {
+  const db = await openFoundryDb();
+  const tx = db.transaction('app_settings', 'readwrite');
+  tx.objectStore('app_settings').delete(MASTER_ADDRESS_SETTING_KEY);
+  await txDone(tx);
+}
+

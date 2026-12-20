@@ -1,8 +1,10 @@
 import { HYPERLIQUID_INFO_URL } from './constants.ts';
 import { STRATEGY_MAP } from './strategies/registry.ts';
 import type {
+  ClearinghouseStateSummary,
   ForensicAuditSummary,
   ForensicFillRecord,
+  HyperliquidPositionSummary,
   OrderType,
   QuarantineRecord,
 } from './types.ts';
@@ -100,12 +102,23 @@ export function sanitizeRawFills(
     const cancelled =
       raw.cancelled === true || status === 'cancelled' || status === 'canceled';
 
-    const cloid = toStringField(raw.cloid) || toStringField(raw.oid) || undefined;
-    const strategyId = extractStrategyFromCloidOrField(raw);
-    const time = toFiniteNumber(raw.time ?? raw.closedAt ?? raw.ts);
-    const entryPrice = toFiniteNumber(raw.entryPrice ?? raw.entryPx ?? raw.px);
-    const exitPrice = toFiniteNumber(raw.exitPrice ?? raw.exitPx ?? raw.px);
-    const size = toFiniteNumber(raw.size ?? raw.sz);
+    const cloid =
+      toStringField(raw.cloid) ||
+      toStringField(raw.tid) ||
+      toStringField(raw.oid) ||
+      (raw.tid !== undefined ? String(raw.tid) : '') ||
+      (raw.oid !== undefined ? String(raw.oid) : '') ||
+      undefined;
+    const rawStrat = extractStrategyFromCloidOrField(raw);
+    const strategyId =
+      rawStrat ??
+      (source === 'HYPERLIQUID_REST' || source === 'CSV_IMPORT' || source === 'JSONL_IMPORT'
+        ? toStringField(raw.dir) || 'HYPERLIQUID_DIRECT'
+        : null);
+    const time = toFiniteNumber(raw.time ?? raw.closedAt ?? raw.ts ?? raw.timestamp);
+    const entryPrice = toFiniteNumber(raw.entryPrice ?? raw.entryPx ?? raw.px ?? raw.price);
+    const exitPrice = toFiniteNumber(raw.exitPrice ?? raw.exitPx ?? raw.px ?? raw.price);
+    const size = toFiniteNumber(raw.size ?? raw.sz ?? raw.qty ?? raw.amount);
     const feeRaw = toFiniteNumber(raw.fee);
     const fee = Number.isFinite(feeRaw) ? Math.abs(feeRaw) : 0;
     const closedPnlRaw = toFiniteNumber(raw.closedPnl ?? raw.pnl ?? raw.realizedPnl);
@@ -117,7 +130,7 @@ export function sanitizeRawFills(
     const detectToExecMs = Number.isFinite(detectToExecRaw) && detectToExecRaw >= 0 ? detectToExecRaw : 0;
     const holdDurationMs = Number.isFinite(holdDurRaw) && holdDurRaw >= 0 ? holdDurRaw : 0;
 
-    // Deduplicación por cloid y huella compuesta (symbol, side, round(pnl*100), ventana 5000ms)
+    // Deduplicación por cloid/tid y huella compuesta (symbol, side, round(pnl*100), ventana 5000ms)
     if (cloid && seenCloids.has(cloid)) {
       deduplicatedCount++;
       continue;
@@ -357,13 +370,197 @@ export function parseJsonlOrJsonFills(rawText: string): Array<Record<string, unk
   return out;
 }
 
+// Parseador CSV seguro de trades reales (Hyperliquid export o estándar)
+export function parseCsvFills(rawText: string): Array<Record<string, unknown>> {
+  const lines = rawText
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2) return [];
+
+  const splitLine = (line: string): string[] => {
+    const out: string[] = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch === ',' && !inQuotes) {
+        out.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    out.push(cur.trim());
+    return out;
+  };
+
+  const headers = splitLine(lines[0]).map((h) => h.trim().toLowerCase());
+  const records: Array<Record<string, unknown>> = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = splitLine(lines[i]);
+    if (cols.length === 0) continue;
+    const obj: Record<string, unknown> = {};
+    for (let c = 0; c < headers.length; c++) {
+      const key = headers[c];
+      const val = cols[c] ?? '';
+      if (!key) continue;
+      if (key === 'symbol' || key === 'coin' || key === 'pair') obj.symbol = val;
+      else if (key === 'side' || key === 'dir' || key === 'direction') {
+        if (!obj.side) obj.side = val;
+        if (key === 'dir') obj.dir = val;
+      } else if (key === 'px' || key === 'price' || key === 'entryprice' || key === 'entrypx') {
+        obj.px = val;
+        if (key === 'entryprice' || key === 'entrypx') obj.entryPrice = val;
+      } else if (key === 'exitprice' || key === 'exitpx') obj.exitPrice = val;
+      else if (key === 'sz' || key === 'size' || key === 'qty' || key === 'amount') obj.sz = val;
+      else if (key === 'fee' || key === 'fees') obj.fee = val;
+      else if (key === 'closedpnl' || key === 'pnl' || key === 'realizedpnl') obj.closedPnl = val;
+      else if (key === 'time' || key === 'ts' || key === 'timestamp' || key === 'date') {
+        const numeric = Number(val);
+        obj.time = Number.isFinite(numeric)
+          ? numeric < 1e12
+            ? numeric * 1000
+            : numeric
+          : Date.parse(val);
+      } else if (key === 'strategyid' || key === 'strategy') obj.strategyId = val;
+      else if (key === 'cloid' || key === 'oid' || key === 'tid') obj[key] = val;
+      else if (key === 'ordertype' || key === 'crossed') obj[key] = val;
+      else obj[key] = val;
+    }
+    records.push(obj);
+  }
+  return records;
+}
+
+export function isValidHyperliquidAddress(address: string): boolean {
+  return /^0x[a-fA-F0-9]{40}$/.test(address.trim());
+}
+
+// Consulta pública de solo lectura userFills en Hyperliquid
+export async function fetchHyperliquidUserFills(
+  walletAddress: string,
+): Promise<ForensicAuditSummary> {
+  const cleanWallet = walletAddress.trim();
+  if (!isValidHyperliquidAddress(cleanWallet)) {
+    throw new Error('Dirección pública inválida (se espera 0x + 40 hexadecimales).');
+  }
+
+  const res = await fetch(HYPERLIQUID_INFO_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'userFills',
+      user: cleanWallet,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Hyperliquid userFills respondió HTTP ${res.status}.`);
+  }
+
+  const raw = (await res.json()) as unknown;
+  const list = Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
+  return ingestAndPersistForensicFills(list, 'HYPERLIQUID_REST', cleanWallet);
+}
+
+// Consulta pública de solo lectura clearinghouseState en Hyperliquid
+export async function fetchHyperliquidClearinghouseState(
+  walletAddress: string,
+): Promise<ClearinghouseStateSummary> {
+  const cleanWallet = walletAddress.trim();
+  if (!isValidHyperliquidAddress(cleanWallet)) {
+    throw new Error('Dirección pública inválida (se espera 0x + 40 hexadecimales).');
+  }
+
+  const res = await fetch(HYPERLIQUID_INFO_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      type: 'clearinghouseState',
+      user: cleanWallet,
+    }),
+  });
+
+  if (!res.ok) {
+    throw new Error(`Hyperliquid clearinghouseState respondió HTTP ${res.status}.`);
+  }
+
+  const raw = (await res.json()) as {
+    marginSummary?: {
+      accountValue?: string | number;
+      totalMarginUsed?: string | number;
+      totalNtlPos?: string | number;
+    };
+    crossMarginSummary?: {
+      accountValue?: string | number;
+      totalMarginUsed?: string | number;
+      totalNtlPos?: string | number;
+    };
+    withdrawable?: string | number;
+    assetPositions?: Array<{
+      position?: {
+        coin?: string;
+        szi?: string | number;
+        entryPx?: string | number;
+        positionValue?: string | number;
+        unrealizedPnl?: string | number;
+        returnOnEquity?: string | number;
+        liquidationPx?: string | number | null;
+        leverage?: { value?: string | number };
+        marginUsed?: string | number;
+      };
+    }>;
+  };
+
+  const margin = raw.marginSummary ?? raw.crossMarginSummary ?? {};
+  const positions: HyperliquidPositionSummary[] = [];
+
+  for (const item of Array.isArray(raw.assetPositions) ? raw.assetPositions : []) {
+    const p = item?.position;
+    if (!p || !p.coin) continue;
+    const szi = toFiniteNumber(p.szi);
+    if (!Number.isFinite(szi) || Math.abs(szi) < 1e-12) continue;
+    const liqPxRaw = p.liquidationPx !== null && p.liquidationPx !== undefined ? toFiniteNumber(p.liquidationPx) : NaN;
+    positions.push({
+      coin: String(p.coin),
+      size: szi,
+      entryPx: Number.isFinite(toFiniteNumber(p.entryPx)) ? toFiniteNumber(p.entryPx) : 0,
+      positionValue: Number.isFinite(toFiniteNumber(p.positionValue)) ? toFiniteNumber(p.positionValue) : 0,
+      unrealizedPnl: Number.isFinite(toFiniteNumber(p.unrealizedPnl)) ? toFiniteNumber(p.unrealizedPnl) : 0,
+      returnOnEquity: Number.isFinite(toFiniteNumber(p.returnOnEquity)) ? toFiniteNumber(p.returnOnEquity) : 0,
+      liquidationPx: Number.isFinite(liqPxRaw) && liqPxRaw > 0 ? liqPxRaw : null,
+      leverage: Number.isFinite(toFiniteNumber(p.leverage?.value)) ? toFiniteNumber(p.leverage?.value) : 0,
+      marginUsed: Number.isFinite(toFiniteNumber(p.marginUsed)) ? toFiniteNumber(p.marginUsed) : 0,
+    });
+  }
+
+  return {
+    address: cleanWallet,
+    accountValue: Number.isFinite(toFiniteNumber(margin.accountValue)) ? toFiniteNumber(margin.accountValue) : 0,
+    totalMarginUsed: Number.isFinite(toFiniteNumber(margin.totalMarginUsed)) ? toFiniteNumber(margin.totalMarginUsed) : 0,
+    totalNtlPos: Number.isFinite(toFiniteNumber(margin.totalNtlPos)) ? toFiniteNumber(margin.totalNtlPos) : 0,
+    withdrawable: Number.isFinite(toFiniteNumber(raw.withdrawable)) ? toFiniteNumber(raw.withdrawable) : 0,
+    positions,
+    fetchedAt: Date.now(),
+  };
+}
+
 // Consulta pública de solo lectura userFillsByTime en Hyperliquid
 export async function fetchReadOnlyHyperliquidFills(
   walletAddress: string,
-  lookbackDays = 7,
+  lookbackDays = 14,
 ): Promise<ForensicAuditSummary> {
   const cleanWallet = walletAddress.trim();
-  if (!/^0x[a-fA-F0-9]{40}$/.test(cleanWallet)) {
+  if (!isValidHyperliquidAddress(cleanWallet)) {
     throw new Error('Dirección pública inválida (se espera 0x + 40 hexadecimales).');
   }
 

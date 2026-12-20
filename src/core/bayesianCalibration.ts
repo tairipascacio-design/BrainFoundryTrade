@@ -5,7 +5,6 @@ import type {
   CalibrationLayerInputs,
   CalibrationStatus,
   ForensicAuditSummary,
-  GhostSimulatedTrade,
   QuantEngineConfig,
 } from './types.ts';
 
@@ -21,12 +20,11 @@ function perfToMultiplier(expectancyR: number, profitFactor: number, fillRate = 
 }
 
 /**
- * Calibración Integral Bayesiana de 5 Capas (sin escalón rígido de 25 trades):
- *   1) Base Histórica real (OOS)
+ * Calibración Integral Bayesiana basada exclusivamente en datos reales:
+ *   1) Base Histórica real de Hyperliquid (OOS)
  *   2) Doctrina del Corpus (prior)
- *   3) Ghost Bot en vivo
- *   4) Forense saneado de la Flota
- *   5) Supervivencia Red Team
+ *   3) Fills reales ingeridos (userFills / JSON / CSV auditados por CÓRTEX)
+ *   4) Supervivencia Red Team (Walk-Forward OOS)
  *
  * Fórmula exacta:
  *   W_sistema = (1 - alpha) * W_previo + alpha * W_flota
@@ -85,12 +83,10 @@ export function calibrateStrategyIntegral(
     status = 'PENALIZED';
   }
 
-  // B) Subida ganada (1.01x a 1.50x): exige coincidencia positiva en Histórico OOS + Ghost + Flota
+  // B) Subida ganada (1.01x a 1.50x): exige evidencia positiva real en Histórico OOS + Trades reales
   const earnedUpgrade =
     input.historicalTrades > 0 &&
     input.historicalOosR > 0 &&
-    input.ghostTrades >= 3 &&
-    input.ghostExpectancyR > 0 &&
     input.fleetTrades >= 3 &&
     input.fleetExpectancyR > 0 &&
     input.redTeamMultiplier >= 0.85;
@@ -124,33 +120,16 @@ export function calibrateStrategyIntegral(
 export function recalibrateAllStrategies(
   existingWeights: Record<string, BayesianCalibration>,
   forensic: ForensicAuditSummary | null,
-  ghostTrades: GhostSimulatedTrade[],
   cfg: QuantEngineConfig,
   historicalByStrat: Record<string, { oosR: number; pf: number; trades: number }> = {},
   prunedByRedTeam: Set<string> = new Set(),
 ): Record<string, BayesianCalibration> {
-  // Agrega resultados del Ghost Bot por estrategia impulsora
-  const ghostAgg = new Map<string, { trades: number; sumR: number; win: number; loss: number }>();
-  for (let i = 0; i < ghostTrades.length; i++) {
-    const tr = ghostTrades[i];
-    for (let j = 0; j < tr.strategyDrivers.length; j++) {
-      const id = tr.strategyDrivers[j];
-      const b = ghostAgg.get(id) ?? { trades: 0, sumR: 0, win: 0, loss: 0 };
-      b.trades++;
-      b.sumR += tr.rMultiple;
-      if (tr.rMultiple > 0) b.win += tr.rMultiple;
-      else b.loss += Math.abs(tr.rMultiple);
-      ghostAgg.set(id, b);
-    }
-  }
-
   const out: Record<string, BayesianCalibration> = {};
 
   for (let i = 0; i < STRATEGY_REGISTRY.length; i++) {
     const def = STRATEGY_REGISTRY[i];
     const prev = existingWeights[def.id];
     const fStat = forensic?.byStrategy[def.id];
-    const gStat = ghostAgg.get(def.id);
     const hStat = historicalByStrat[def.id];
 
     const layerInputs: CalibrationLayerInputs = {
@@ -159,10 +138,9 @@ export function recalibrateAllStrategies(
       historicalProfitFactor: hStat?.pf ?? 1,
       historicalTrades: hStat?.trades ?? 0,
       corpusPriorWeight: clamp(def.defaultPriorWeight * 0.85, 0.50, 1.00),
-      ghostExpectancyR: gStat && gStat.trades > 0 ? gStat.sumR / gStat.trades : 0,
-      ghostProfitFactor:
-        gStat && gStat.loss > 1e-8 ? gStat.win / gStat.loss : gStat && gStat.win > 0 ? 2.5 : 1.0,
-      ghostTrades: gStat?.trades ?? 0,
+      ghostExpectancyR: 0,
+      ghostProfitFactor: 1.0,
+      ghostTrades: 0,
       fleetExpectancyR: fStat?.expectancyR ?? 0,
       fleetProfitFactor: fStat?.profitFactor ?? 1,
       fleetTrades: fStat?.trades ?? 0,
@@ -178,7 +156,6 @@ export function recalibrateAllStrategies(
   for (const [id, prev] of Object.entries(existingWeights)) {
     if (out[id]) continue;
     const fStat = forensic?.byStrategy[id];
-    const gStat = ghostAgg.get(id);
     out[id] = calibrateStrategyIntegral(
       {
         strategyId: id,
@@ -186,10 +163,9 @@ export function recalibrateAllStrategies(
         historicalProfitFactor: 1,
         historicalTrades: 0,
         corpusPriorWeight: clamp(prev.priorWeight, 0.50, 1.00),
-        ghostExpectancyR: gStat && gStat.trades > 0 ? gStat.sumR / gStat.trades : 0,
-        ghostProfitFactor:
-          gStat && gStat.loss > 1e-8 ? gStat.win / gStat.loss : gStat && gStat.win > 0 ? 2.5 : 1.0,
-        ghostTrades: gStat?.trades ?? 0,
+        ghostExpectancyR: 0,
+        ghostProfitFactor: 1.0,
+        ghostTrades: 0,
         fleetExpectancyR: fStat?.expectancyR ?? 0,
         fleetProfitFactor: fStat?.profitFactor ?? 1,
         fleetTrades: fStat?.trades ?? 0,

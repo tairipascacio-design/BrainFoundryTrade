@@ -1,6 +1,6 @@
 {
   "name": "TUG777 Brain Foundry",
-  "description": "Consola soberana bajo demanda de ingeniería, entrenamiento y validación cuantitativa para perpetuos de Hyperliquid (solo lectura y simulación).",
+  "description": "Consola soberana bajo demanda de ingeniería, entrenamiento y validación cuantitativa para perpetuos de Hyperliquid (solo lectura, datos reales).",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

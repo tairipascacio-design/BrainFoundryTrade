@@ -272,7 +272,7 @@ export const TapeCanvas: React.FC<TapeCanvasProps> = React.memo(({ symbol, snaps
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Marcadores de entrada / veto Ghost Bot
+      // Marcadores de señal / veto del motor en vivo
       for (let i = 0; i < windowBuf.length; i++) {
         const pt = windowBuf[i];
         if (!pt.marker) continue;
