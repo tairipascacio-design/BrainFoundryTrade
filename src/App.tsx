@@ -29,6 +29,10 @@ import {
   fetchHyperliquidUserFills,
   isValidHyperliquidAddress,
 } from './core/cortexForensic.ts';
+import {
+  computeUnifiedFillMetrics,
+  reconstructAndAttributeTrades,
+} from './core/realMetricsEngine.ts';
 import { GhostValidator } from './core/ghostValidator.ts';
 import { sealBrainPackage } from './core/releaseCrypto.ts';
 import type {
@@ -57,18 +61,23 @@ import {
   clearMasterAddress,
   deleteCustomStrategy,
   getAgentLogs,
+  getAllCandles,
   getBrainRevisions,
   getCorpusDocs,
+  getCounterExamples,
   getCustomStrategies,
   getFleetBots,
   getFleetFills,
+  getFundingHistory,
   getQuarantineRecords,
   initFoundryDb,
-  loadMasterAddress,
+  loadGlobalState,
+  loadGlobalStateSync,
   loadRelaySettings,
   pruneAgentLogs,
   putBrainRevision,
   putCustomStrategy,
+  saveGlobalState,
   saveMasterAddress,
   upsertCandles,
   upsertCounterExamples,
@@ -132,9 +141,12 @@ export default function App() {
   const [perpQuery, setPerpQuery] = useState<string>('');
   const [toasts, setToasts] = useState<TacticalToastItem[]>([]);
 
+  const syncMirror = useMemo(() => loadGlobalStateSync(), []);
   const [wsState, setWsState] = useState<'CONNECTING' | 'OPEN' | 'RECONNECTING' | 'CLOSED'>('CONNECTING');
   const [workerAgents, setWorkerAgents] = useState<AgentStatus[]>([]);
-  const [orchestratorAgents, setOrchestratorAgents] = useState<OrchestratorAgentStatus[]>([]);
+  const [orchestratorAgents, setOrchestratorAgents] = useState<OrchestratorAgentStatus[]>(
+    () => syncMirror?.orchestratorAgents ?? [],
+  );
 
   const [snapshots, setSnapshots] = useState<Record<string, MarketSnapshot>>({});
   const [decisions, setDecisions] = useState<Record<string, BrainDecision>>({});
@@ -150,10 +162,17 @@ export default function App() {
   const [fleetBots, setFleetBots] = useState<FleetBotDestination[]>([]);
   const [relaySettings, setRelaySettings] = useState<RelaySettings | null>(null);
   const [agentLogs, setAgentLogs] = useState<AgentLogEntry[]>([]);
-  const [lastForensic, setLastForensic] = useState<ForensicAuditSummary | null>(null);
+  const [lastForensic, setLastForensic] = useState<ForensicAuditSummary | null>(
+    () => syncMirror?.lastForensic ?? null,
+  );
   const [ghostSnap, setGhostSnap] = useState<GhostValidatorSnapshot | null>(null);
-  const [masterAddress, setMasterAddress] = useState<string>('');
-  const [clearinghouse, setClearinghouse] = useState<ClearinghouseStateSummary | null>(null);
+  const [historicalCeCount, setHistoricalCeCount] = useState<number>(0);
+  const [masterAddress, setMasterAddress] = useState<string>(
+    () => syncMirror?.masterAddress ?? '',
+  );
+  const [clearinghouse, setClearinghouse] = useState<ClearinghouseStateSummary | null>(
+    () => syncMirror?.clearinghouse ?? null,
+  );
   const [accountBusy, setAccountBusy] = useState<boolean>(false);
   const [accountStatus, setAccountStatus] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -194,6 +213,8 @@ export default function App() {
 
   const lastRegimeRef = useRef<string | null>(null);
   const lastQuarantineCountRef = useRef<number>(0);
+  const lastAgentsPersistRef = useRef<number>(0);
+  const autoBootstrapDoneRef = useRef<boolean>(false);
 
   const pushToast = useCallback((tone: TacticalToastTone, title: string, detail: string) => {
     const id = `toast-${Date.now()}-${Math.floor(Math.random() * 1e4)}`;
@@ -222,15 +243,17 @@ export default function App() {
         quarantine,
         bots,
         relay,
+        storedCe,
       ] = await Promise.all([
         getBrainRevisions(),
         getCorpusDocs(),
         getCustomStrategies(),
         getAgentLogs(160),
-        getFleetFills(2000),
+        getFleetFills(3000),
         getQuarantineRecords(400),
         getFleetBots(),
         loadRelaySettings(),
+        getCounterExamples(1000),
       ]);
       setRevisions(storedRevs);
       setCorpusDocs(docs);
@@ -240,21 +263,39 @@ export default function App() {
       setQuarantineRecords(quarantine);
       setFleetBots(bots);
       setRelaySettings(relay);
+
+      // Reconstruir y contar contra-ejemplos reales desde los trades cerrados existentes
+      let ceCount = storedCe.filter((c) => c.labeled).length;
+      if (fills.length > 0) {
+        const [c15, c5, c1, fh] = await Promise.all([
+          getAllCandles('15m', 15000),
+          getAllCandles('5m', 8000),
+          getAllCandles('1m', 4000),
+          getFundingHistory(undefined, 5000),
+        ]);
+        const unified = computeUnifiedFillMetrics(fills);
+        const attr = reconstructAndAttributeTrades(unified.pairedTrades, c15, c5, c1, fh);
+        if (attr.counterExamples.length > 0) {
+          await upsertCounterExamples(attr.counterExamples).catch(() => {});
+          ceCount = Math.max(ceCount, attr.counterExamples.length);
+        }
+      }
+      setHistoricalCeCount(ceCount);
     } catch (err) {
       showNotice(false, err instanceof Error ? err.message : 'Error leyendo IndexedDB.');
     }
   }, [showNotice]);
 
-  // Inicializar IndexedDB + revisión base + observador real + Orquestador 8 Agentes
+  // Inicializar IndexedDB + revisión base + estado global persistido + Orquestador 8 Agentes
   useEffect(() => {
     let active = true;
     const boot = async () => {
       try {
         const baseline = buildBaselineBrainPackage(1);
         await initFoundryDb(baseline);
-        const [storedRevs, savedMaster] = await Promise.all([
+        const [storedRevs, globalState] = await Promise.all([
           getBrainRevisions(),
-          loadMasterAddress(),
+          loadGlobalState(),
         ]);
         if (!active) return;
 
@@ -265,8 +306,14 @@ export default function App() {
         setRevisions(storedRevs);
         setBrainPkg(champion);
         setChallengerPkg(staging);
-        if (savedMaster) {
-          setMasterAddress(savedMaster);
+        if (globalState.masterAddress) {
+          setMasterAddress(globalState.masterAddress);
+        }
+        if (globalState.clearinghouse) {
+          setClearinghouse(globalState.clearinghouse);
+        }
+        if (globalState.lastForensic) {
+          setLastForensic(globalState.lastForensic);
         }
 
         const ghost = new GhostValidator(champion, staging ?? champion, 0, {
@@ -277,23 +324,95 @@ export default function App() {
         ghostRef.current = ghost;
         setGhostSnap(ghost.getSnapshot());
 
-        const orch = new CircularOrchestrator({
-          onAgentsUpdate: setOrchestratorAgents,
-          onLog: (entry) => setAgentLogs((prev) => [entry, ...prev].slice(0, 160)),
-          onProgress: (stage, pct, detail) => setCycleProgress({ stage, pct, detail }),
-          onChampionChanged: (pkg) => {
-            setBrainPkg(pkg);
-            void getBrainRevisions().then(setRevisions).catch(() => {});
+        const orch = new CircularOrchestrator(
+          {
+            onAgentsUpdate: (agents) => {
+              setOrchestratorAgents(agents);
+              const now = Date.now();
+              if (now - lastAgentsPersistRef.current >= 1200) {
+                lastAgentsPersistRef.current = now;
+                void saveGlobalState({ orchestratorAgents: agents }).catch(() => {});
+              }
+            },
+            onLog: (entry) => setAgentLogs((prev) => [entry, ...prev].slice(0, 160)),
+            onProgress: (stage, pct, detail) => setCycleProgress({ stage, pct, detail }),
+            onChampionChanged: (pkg) => {
+              setBrainPkg(pkg);
+              void getBrainRevisions().then(setRevisions).catch(() => {});
+            },
+            onChallengerChanged: (pkg) => {
+              setChallengerPkg(pkg);
+              void getBrainRevisions().then(setRevisions).catch(() => {});
+            },
           },
-          onChallengerChanged: (pkg) => {
-            setChallengerPkg(pkg);
-            void getBrainRevisions().then(setRevisions).catch(() => {});
-          },
-        });
+          globalState.orchestratorAgents,
+        );
         orchestratorRef.current = orch;
         setOrchestratorAgents(orch.getAgents());
 
         await refreshAllData();
+
+        // Auto-bootstrap silencioso en segundo plano si los datos están vencidos (>15 min)
+        if (!autoBootstrapDoneRef.current && active) {
+          autoBootstrapDoneRef.current = true;
+          const staleMs = 15 * 60_000;
+          const now = Date.now();
+
+          if (
+            globalState.masterAddress &&
+            isValidHyperliquidAddress(globalState.masterAddress) &&
+            (now - globalState.lastAccountSyncAt > staleMs || !globalState.clearinghouse)
+          ) {
+            void (async () => {
+              try {
+                const [fillsSummary, chState] = await Promise.all([
+                  fetchHyperliquidUserFills(globalState.masterAddress),
+                  fetchHyperliquidClearinghouseState(globalState.masterAddress),
+                ]);
+                if (!active) return;
+                setClearinghouse(chState);
+                setLastForensic(fillsSummary);
+                await saveGlobalState({
+                  masterAddress: globalState.masterAddress,
+                  clearinghouse: chState,
+                  lastForensic: fillsSummary,
+                  lastAccountSyncAt: Date.now(),
+                });
+                await refreshAllData();
+              } catch {
+                // Silent background retry failure; user can still sync manually
+              }
+            })();
+          }
+
+          if (now - globalState.lastArchiveSyncAt > staleMs) {
+            window.setTimeout(() => {
+              const worker = feedWorkerRef.current;
+              if (!worker) return;
+              const top10 = HL_UNIVERSE_TOP54.slice(0, 10);
+              for (const sym of top10) {
+                worker.postMessage({
+                  type: 'REQUEST_CANDLE_BACKFILL',
+                  symbol: sym,
+                  interval: '15m',
+                  bars: 1344,
+                } satisfies WorkerInMessage);
+                worker.postMessage({
+                  type: 'REQUEST_CANDLE_BACKFILL',
+                  symbol: sym,
+                  interval: '1h',
+                  bars: 336,
+                } satisfies WorkerInMessage);
+                worker.postMessage({
+                  type: 'REQUEST_FUNDING_BACKFILL',
+                  symbol: sym,
+                  days: 14,
+                } satisfies WorkerInMessage);
+              }
+              void saveGlobalState({ lastArchiveSyncAt: Date.now() }).catch(() => {});
+            }, 800);
+          }
+        }
       } catch (err) {
         if (!active) return;
         showNotice(false, err instanceof Error ? err.message : 'Fallo al iniciar IndexedDB.');
@@ -469,6 +588,12 @@ export default function App() {
 
         setClearinghouse(chState);
         setLastForensic(fillsSummary);
+        await saveGlobalState({
+          masterAddress: clean,
+          clearinghouse: chState,
+          lastForensic: fillsSummary,
+          lastAccountSyncAt: Date.now(),
+        });
         await refreshAllData();
 
         const msg =
@@ -509,6 +634,19 @@ export default function App() {
         interval,
         bars,
       });
+      void saveGlobalState({ lastArchiveSyncAt: Date.now() }).catch(() => {});
+    },
+    [postToFeedWorker],
+  );
+
+  const handleRequestFundingBackfill = useCallback(
+    (symbol: string, days = 14) => {
+      postToFeedWorker({
+        type: 'REQUEST_FUNDING_BACKFILL',
+        symbol,
+        days,
+      });
+      void saveGlobalState({ lastArchiveSyncAt: Date.now() }).catch(() => {});
     },
     [postToFeedWorker],
   );
@@ -538,7 +676,15 @@ export default function App() {
           }
         },
       );
-      if (report.forensic) setLastForensic(report.forensic);
+      if (report.forensic) {
+        setLastForensic(report.forensic);
+        void saveGlobalState({
+          lastForensic: report.forensic,
+          orchestratorAgents: orch.getAgents(),
+        }).catch(() => {});
+      } else {
+        void saveGlobalState({ orchestratorAgents: orch.getAgents() }).catch(() => {});
+      }
       if (report.status === 'OK') {
         const msg = `rev ${report.candidateRevision ?? '?'} (${report.redTeamVerdict ?? 'OK'}) lista en Challenger.`;
         showNotice(true, `Ciclo completo: ${msg}`);
@@ -952,6 +1098,7 @@ export default function App() {
             decision={decisions[selectedSymbol]}
             quantConfig={brainPkg.quantConfig}
             observerSnap={ghostSnap}
+            historicalCeCount={historicalCeCount}
             masterAddress={masterAddress}
             clearinghouse={clearinghouse}
             realFills={fleetFills}
@@ -979,6 +1126,7 @@ export default function App() {
           <MarketArchiveTab
             harvesterAgent={harvesterAgent}
             onRequestBackfill={handleRequestBackfill}
+            onRequestFundingBackfill={handleRequestFundingBackfill}
             onArchiveChanged={refreshAllData}
           />
         )}
@@ -1014,6 +1162,7 @@ export default function App() {
         {activeTab === '06-FleetDistro' && (
           <FleetDistroTab
             champion={brainPkg}
+            challenger={challengerPkg}
             fleetBots={fleetBots}
             relaySettings={relaySettings}
             orchestratorAgents={orchestratorAgents}

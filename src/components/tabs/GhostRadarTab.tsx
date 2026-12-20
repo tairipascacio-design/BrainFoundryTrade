@@ -2,11 +2,11 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { RefreshCw, Trash2 } from 'lucide-react';
 import { ConfluenceReticle } from '../ConfluenceReticle.tsx';
 import { TapeCanvas } from '../TapeCanvas.tsx';
+import { computeUnifiedFillMetrics } from '../../core/realMetricsEngine.ts';
 import type {
   BrainDecision,
   ClearinghouseStateSummary,
   FleetFillRecord,
-  ForensicFillRecord,
   GhostValidatorSnapshot,
   MarketSnapshot,
   QuantEngineConfig,
@@ -18,6 +18,7 @@ interface GhostRadarTabProps {
   decision: BrainDecision | undefined;
   quantConfig: QuantEngineConfig;
   observerSnap: GhostValidatorSnapshot | null;
+  historicalCeCount?: number;
   masterAddress: string;
   clearinghouse: ClearinghouseStateSummary | null;
   realFills: FleetFillRecord[];
@@ -63,6 +64,7 @@ export const GhostRadarTab: React.FC<GhostRadarTabProps> = ({
   decision,
   quantConfig,
   observerSnap,
+  historicalCeCount = 0,
   masterAddress,
   clearinghouse,
   realFills,
@@ -84,38 +86,20 @@ export const GhostRadarTab: React.FC<GhostRadarTabProps> = ({
   }, []);
 
   const realStats = useMemo(() => {
-    const rows = realFills as Array<Partial<ForensicFillRecord> & FleetFillRecord>;
-    let netPnl = 0;
-    let totalFees = 0;
-    let wins = 0;
-    let grossWin = 0;
-    let grossLoss = 0;
-    let closedCount = 0;
-
-    for (const f of rows) {
-      totalFees += Math.abs(f.fee ?? 0);
-      const net = typeof f.netPnlUsdc === 'number' ? f.netPnlUsdc : (f.closedPnl ?? 0) - Math.abs(f.fee ?? 0);
-      netPnl += net;
-      if (Math.abs(f.closedPnl ?? 0) > 1e-8) {
-        closedCount++;
-        if (net > 0) {
-          wins++;
-          grossWin += net;
-        } else {
-          grossLoss += Math.abs(net);
-        }
-      }
-    }
-
+    const unified = computeUnifiedFillMetrics(realFills);
     return {
-      totalFills: rows.length,
-      closedCount,
-      netPnl,
-      totalFees,
-      winRate: closedCount > 0 ? wins / closedCount : 0,
-      profitFactor: grossLoss > 1e-8 ? grossWin / grossLoss : grossWin > 0 ? 3.0 : 0,
+      totalFills: unified.totalFills,
+      closedCount: unified.pairedTradesCount,
+      netPnl: unified.netPnlUsdc,
+      totalFees: unified.totalFees,
+      winRate: unified.winRate,
+      profitFactor: unified.profitFactor,
+      expectancyR: unified.expectancyR,
     };
   }, [realFills]);
+
+  const totalCeCaptured = (observerSnap?.counterExamplesCaptured ?? 0) + historicalCeCount;
+  const totalCeLabeled = (observerSnap?.counterExamplesLabeled ?? 0) + historicalCeCount;
 
   const regimeColor =
     decision?.regime === 'IMPULSO'
@@ -314,7 +298,7 @@ export const GhostRadarTab: React.FC<GhostRadarTabProps> = ({
             </p>
           </div>
           <div className="text-[11px] font-mono tabular-nums text-slate-400">
-            Contra-ejemplos reales L2: <strong className="text-slate-200">{observerSnap?.counterExamplesCaptured ?? 0}</strong> · etiquetados <strong className="text-[#22C55E]">{observerSnap?.counterExamplesLabeled ?? 0}</strong>
+            Contra-ejemplos reales: <strong className="text-slate-200">{totalCeCaptured}</strong> · etiquetados <strong className="text-[#22C55E]">{totalCeLabeled}</strong>
           </div>
         </div>
 

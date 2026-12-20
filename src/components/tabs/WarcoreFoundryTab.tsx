@@ -182,7 +182,7 @@ export const WarcoreFoundryTab: React.FC<WarcoreFoundryTabProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-800/50">
                 {strategiesInFamily.map((def) => {
-                  const cal = activeBrain.strategyWeights[def.id];
+                  const cal = displayBrain.strategyWeights[def.id] ?? activeBrain.strategyWeights[def.id];
                   const read = readingsMap.get(def.id);
                   const effectiveW = cal?.manualOverrideWeight ?? cal?.finalWeight ?? def.defaultPriorWeight;
                   return (

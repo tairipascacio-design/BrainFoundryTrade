@@ -7,6 +7,7 @@ import { clearSymbolArchive, getArchiveStats } from '../../storage/foundryDb.ts'
 interface MarketArchiveTabProps {
   harvesterAgent: AgentStatus | undefined;
   onRequestBackfill: (symbol: string, interval: CandleInterval, bars: number) => void;
+  onRequestFundingBackfill: (symbol: string, days?: number) => void;
   onArchiveChanged: () => Promise<void>;
 }
 
@@ -30,6 +31,7 @@ function fmtBytes(bytes: number): string {
 export const MarketArchiveTab: React.FC<MarketArchiveTabProps> = ({
   harvesterAgent,
   onRequestBackfill,
+  onRequestFundingBackfill,
   onArchiveChanged,
 }) => {
   const [stats, setStats] = useState<ArchiveSymbolStat[]>([]);
@@ -61,18 +63,20 @@ export const MarketArchiveTab: React.FC<MarketArchiveTabProps> = ({
     const symbols = HL_UNIVERSE_TOP54.slice(0, universeSize);
     setBusy(true);
     for (const sym of symbols) {
-      onRequestBackfill(sym, '1m', 240);
-      onRequestBackfill(sym, '5m', 120);
-      onRequestBackfill(sym, '15m', 96);
-      onRequestBackfill(sym, '1h', 72);
+      onRequestBackfill(sym, '15m', 1344); // 14 días
+      onRequestBackfill(sym, '1h', 336);   // 14 días
+      onRequestBackfill(sym, '5m', 576);   // 48 h
+      onRequestBackfill(sym, '1m', 480);   // 8 h
+      onRequestFundingBackfill(sym, 14);   // 14 días de fundingHistory
     }
     setStatusMsg(
-      `Encoladas ${symbols.length * 4} solicitudes incrementales (1m/5m/15m/1h) para Top ${universeSize} en la cola anti-429.`,
+      `Encoladas ${symbols.length * 5} solicitudes incrementales (15m/1h 14d · 5m · 1m · funding 14d) para Top ${universeSize} en la cola anti-429.`,
     );
+    void onArchiveChanged();
     setTimeout(() => {
       setBusy(false);
       void loadStats();
-    }, 1200);
+    }, 1500);
   };
 
   const handleClearSymbol = async (symbol?: string) => {

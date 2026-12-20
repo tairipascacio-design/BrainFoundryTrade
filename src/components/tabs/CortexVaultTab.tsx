@@ -8,12 +8,12 @@ import {
   parseCsvFills,
   parseJsonlOrJsonFills,
 } from '../../core/cortexForensic.ts';
+import { computeUnifiedFillMetrics } from '../../core/realMetricsEngine.ts';
 import type {
   CorpusEntry,
   FleetBotDestination,
   FleetFillRecord,
   ForensicAuditSummary,
-  ForensicFillRecord,
   QuarantineRecord,
   RelaySettings,
 } from '../../core/types.ts';
@@ -28,13 +28,6 @@ interface CortexVaultTabProps {
   relaySettings: RelaySettings | null;
   lastForensic: ForensicAuditSummary | null;
   onRefreshData: () => Promise<void>;
-}
-
-function percentile(values: number[], p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p)));
-  return sorted[idx];
 }
 
 function fmtSigned(v: number, d = 2): string {
@@ -63,33 +56,16 @@ export const CortexVaultTab: React.FC<CortexVaultTabProps> = ({
   const corpusInputRef = useRef<HTMLInputElement | null>(null);
 
   const metrics = useMemo(() => {
-    const valid = fleetFills as Array<Partial<ForensicFillRecord> & FleetFillRecord>;
-    let netPnl = 0;
-    let grossWin = 0;
-    let grossLoss = 0;
-    let sumR = 0;
-    const detectLat: number[] = [];
-    const holdDur: number[] = [];
-
-    for (const f of valid) {
-      const net = typeof f.netPnlUsdc === 'number' ? f.netPnlUsdc : f.closedPnl - f.fee;
-      netPnl += net;
-      if (net > 0) grossWin += net;
-      else grossLoss += Math.abs(net);
-      sumR += f.rMultiple ?? 0;
-      if (typeof f.detectToExecMs === 'number' && f.detectToExecMs > 0) detectLat.push(f.detectToExecMs);
-      if (typeof f.holdDurationMs === 'number' && f.holdDurationMs > 0) holdDur.push(f.holdDurationMs);
-    }
-
+    const unified = computeUnifiedFillMetrics(fleetFills);
     return {
-      count: valid.length,
-      netPnl,
-      expectancyR: valid.length > 0 ? sumR / valid.length : 0,
-      profitFactor: grossLoss > 1e-8 ? grossWin / grossLoss : grossWin > 0 ? 3.0 : 1.0,
-      deP50: percentile(detectLat, 0.5),
-      deP95: percentile(detectLat, 0.95),
-      holdP50: percentile(holdDur, 0.5) / 1000,
-      holdP95: percentile(holdDur, 0.95) / 1000,
+      count: unified.pairedTradesCount > 0 ? unified.pairedTradesCount : unified.totalFills,
+      netPnl: unified.netPnlUsdc,
+      expectancyR: unified.expectancyR,
+      profitFactor: unified.profitFactor,
+      deP50: unified.detectLatP50Ms,
+      deP95: unified.detectLatP95Ms,
+      holdP50: unified.holdP50Sec,
+      holdP95: unified.holdP95Sec,
       fillRate: lastForensic?.fillRate ?? 1.0,
       cancelled: lastForensic?.cancelledCount ?? 0,
     };

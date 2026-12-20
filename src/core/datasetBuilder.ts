@@ -1,4 +1,5 @@
 import { BRAIN_FEATURE_NAMES, DEFAULT_QUANT_CONFIG } from './constants.ts';
+import type { AttributedTradeRecord } from './realMetricsEngine.ts';
 import {
   buildMarketSnapshot,
   createSymbolState,
@@ -17,6 +18,9 @@ const FEATURE_COUNT = BRAIN_FEATURE_NAMES.length; // 16
 const TAKER_FEE_BPS = 3.5; // fee realista HL taker por lado (aprox)
 const DEFAULT_SLIPPAGE_BPS = 1.5;
 
+// Índices de features que requieren L2 book / CVD / OI / Cross-Perp en vivo
+const OHLCV_ABSENT_INDICES = new Set<number>([1, 2, 5, 12, 15]);
+
 interface RawTrainingRow {
   ts: number;
   features: number[];
@@ -25,13 +29,17 @@ interface RawTrainingRow {
   source: 0 | 1 | 2; // 0 = anchor HL, 1 = fleet, 2 = counter-example
 }
 
+function normSym(s: string): string {
+  return s.trim().toUpperCase();
+}
+
 /**
  * Agente 05 — Dataset & Counter-Example Architect
  *
  * Candado 1 (anti-cámara de eco):
  *   Mezcla obligatoriamente >= minHistoricalAnchorRatio (default 35%) de ancla
- *   histórica real de Hyperliquid (candles + fundingHistory guardados en IndexedDB),
- *   fills saneados de la flota y contra-ejemplos de señales vetadas (+1m, +5m, +15m).
+ *   histórica real de Hyperliquid (candles 15m/5m/1m + fundingHistory en IndexedDB),
+ *   trades reales emparejados con contexto OHLCV reconstruido y contra-ejemplos reales.
  */
 export function buildTrainingDataset(
   candles1m: CandleBar[],
@@ -39,39 +47,56 @@ export function buildTrainingDataset(
   fleetFills: FleetFillRecord[],
   counterExamples: CounterExampleRecord[],
   cfg: QuantEngineConfig = DEFAULT_QUANT_CONFIG,
-  horizonBars = 5,
+  horizonBars = 4,
+  options: {
+    candles5m?: CandleBar[];
+    candles15m?: CandleBar[];
+    attributedTrades?: AttributedTradeRecord[];
+  } = {},
 ): DatasetBuildResult {
   const rows: RawTrainingRow[] = [];
+  const candles5m = options.candles5m ?? [];
+  const candles15m = options.candles15m ?? [];
+  const attributedTrades = options.attributedTrades ?? [];
 
-  // Agrupar velas por símbolo y funding por símbolo
+  // Elegir la base OHLCV con mayor profundidad real para el ancla Walk-Forward (15m > 5m > 1m)
+  const use15m = candles15m.length >= 80;
+  const use5m = !use15m && candles5m.length >= 80;
+  const primaryCandles = use15m ? candles15m : use5m ? candles5m : candles1m;
+  const effHorizon = use15m ? Math.max(2, Math.min(horizonBars, 4)) : horizonBars;
+
+  // Agrupar velas por símbolo y funding por símbolo (case-insensitive para kPEPE/etc.)
   const bySymbol = new Map<string, CandleBar[]>();
-  for (let i = 0; i < candles1m.length; i++) {
-    const b = candles1m[i];
-    const list = bySymbol.get(b.symbol) ?? [];
+  for (let i = 0; i < primaryCandles.length; i++) {
+    const b = primaryCandles[i];
+    const key = normSym(b.symbol);
+    const list = bySymbol.get(key) ?? [];
     list.push(b);
-    bySymbol.set(b.symbol, list);
+    bySymbol.set(key, list);
   }
 
   const fundingBySymbol = new Map<string, number[]>();
   for (let i = 0; i < fundingHistory.length; i++) {
     const fh = fundingHistory[i];
-    const list = fundingBySymbol.get(fh.coin) ?? [];
+    const key = normSym(fh.coin);
+    const list = fundingBySymbol.get(key) ?? [];
     list.push(fh.fundingRate);
-    fundingBySymbol.set(fh.coin, list);
+    fundingBySymbol.set(key, list);
   }
 
   // 1) Ancla histórica real de Hyperliquid (source = 0)
   const anchorRows: RawTrainingRow[] = [];
-  bySymbol.forEach((bars, symbol) => {
+  bySymbol.forEach((bars, symKey) => {
     bars.sort((a, b) => a.t - b.t);
-    if (bars.length < 35 + horizonBars) return;
+    if (bars.length < 30 + effHorizon) return;
 
-    const fRates = fundingBySymbol.get(symbol) ?? [];
-    const st = createSymbolState(symbol);
-    st.fundingHistory = fRates.slice(-48);
+    const displaySym = bars[0].symbol || symKey;
+    const fRates = fundingBySymbol.get(symKey) ?? [];
+    const st = createSymbolState(displaySym);
+    st.fundingHistory = fRates.slice(-72);
     if (fRates.length > 0) {
       st.assetCtx = {
-        symbol,
+        symbol: displaySym,
         markPx: bars[bars.length - 1].c,
         oraclePx: bars[bars.length - 1].c,
         midPx: bars[bars.length - 1].c,
@@ -84,16 +109,27 @@ export function buildTrainingDataset(
       };
     }
 
-    // Muestreo cada 2 velas tras calentamiento para evitar autocorrelación excesiva
-    const startIdx = 30;
-    const endIdx = bars.length - horizonBars - 1;
-    const step = bars.length > 260 ? 2 : 1;
+    const startIdx = 24;
+    const endIdx = bars.length - effHorizon - 1;
+    // Mantener volumen de filas manejable pero rico para los 3 folds OOS
+    const targetPerSym = 120;
+    const step = Math.max(1, Math.floor((endIdx - startIdx + 1) / targetPerSym));
+
     for (let i = startIdx; i <= endIdx; i += step) {
-      const windowStart = Math.max(0, i - 60);
-      st.candles1m = bars.slice(windowStart, i + 1);
+      const windowStart = Math.max(0, i - 64);
+      const winBars = bars.slice(windowStart, i + 1);
+      st.candles1m = winBars;
+      st.candles5m = use5m ? winBars : [];
+      st.candles15m = use15m ? winBars : [];
       const currBar = bars[i];
-      const futBar = bars[i + horizonBars];
+      const futBar = bars[i + effHorizon];
       if (!currBar || !futBar || currBar.c <= 0) continue;
+
+      if (st.assetCtx) {
+        st.assetCtx.markPx = currBar.c;
+        st.assetCtx.oraclePx = currBar.c;
+        st.assetCtx.midPx = currBar.c;
+      }
 
       const snap = buildMarketSnapshot(
         st,
@@ -106,13 +142,8 @@ export function buildTrainingDataset(
         },
         currBar.T,
         true,
-        i % 5 === 0,
+        true,
       );
-      if (st.assetCtx) {
-        st.assetCtx.markPx = currBar.c;
-        st.assetCtx.oraclePx = currBar.c;
-        st.assetCtx.midPx = currBar.c;
-      }
 
       const featTyped = extractBrainFeatures(snap);
       const features = Array.from(featTyped);
@@ -121,7 +152,7 @@ export function buildTrainingDataset(
       const rawRetBps = ((futBar.c - currBar.c) / currBar.c) * 10000;
       const costBps = TAKER_FEE_BPS * 2 + DEFAULT_SLIPPAGE_BPS;
       const netLongBps = rawRetBps - costBps;
-      const atrBps = Math.max(snap.atrPct * 100 * 1.4, 8);
+      const atrBps = Math.max(snap.atrPct * 100 * 1.4, 10);
       const rLong = Math.max(-2.5, Math.min(3.5, netLongBps / atrBps));
 
       anchorRows.push({
@@ -134,28 +165,52 @@ export function buildTrainingDataset(
     }
   });
 
-  // 2) Fills saneados reales de la flota (source = 1)
+  // 2) Trades reales emparejados con contexto OHLCV reconstruido (source = 1)
   const fleetRows: RawTrainingRow[] = [];
-  for (let i = 0; i < fleetFills.length; i++) {
-    const f = fleetFills[i];
-    if (f.rMultiple === null || !Number.isFinite(f.rMultiple)) continue;
-    const dir = f.side === 'B' ? 1 : -1;
-    // Construye vector de features acotado desde metadata verificable del fill
-    const feat = new Array<number>(FEATURE_COUNT).fill(0);
-    feat[0] = dir * 0.4;
-    feat[3] = dir * 0.5;
-    feat[4] = f.orderType === 'IOC' ? 0.6 : 0.2;
-    feat[14] = f.adverseFill ? 0.7 : 0.1;
-    fleetRows.push({
-      ts: f.time,
-      features: feat,
-      label: f.rMultiple > 0 ? 1 : 0,
-      returnR: Math.max(-3, Math.min(4, f.rMultiple)),
-      source: 1,
-    });
+  if (attributedTrades.length > 0) {
+    for (let i = 0; i < attributedTrades.length; i++) {
+      const tr = attributedTrades[i];
+      if (!Number.isFinite(tr.rMultiple)) continue;
+      let feat: number[];
+      if (tr.context && tr.context.features.length === FEATURE_COUNT) {
+        feat = tr.context.features.slice(0, FEATURE_COUNT);
+      } else {
+        const dir = tr.direction === 'LONG' ? 1 : -1;
+        feat = new Array<number>(FEATURE_COUNT).fill(0);
+        feat[0] = dir * 0.35;
+        feat[3] = dir * 0.45;
+        feat[4] = tr.closeOrderType === 'IOC' ? 0.6 : 0.2;
+        feat[14] = tr.label === 'CONTRA_EJEMPLO' ? 0.65 : 0.1;
+      }
+      fleetRows.push({
+        ts: tr.entryTs,
+        features: feat,
+        label: tr.label === 'POSITIVO' ? 1 : 0,
+        returnR: Math.max(-3, Math.min(4, tr.rMultiple)),
+        source: 1,
+      });
+    }
+  } else {
+    for (let i = 0; i < fleetFills.length; i++) {
+      const f = fleetFills[i];
+      if (f.rMultiple === null || !Number.isFinite(f.rMultiple)) continue;
+      const dir = f.side === 'B' ? 1 : -1;
+      const feat = new Array<number>(FEATURE_COUNT).fill(0);
+      feat[0] = dir * 0.4;
+      feat[3] = dir * 0.5;
+      feat[4] = f.orderType === 'IOC' ? 0.6 : 0.2;
+      feat[14] = f.adverseFill ? 0.7 : 0.1;
+      fleetRows.push({
+        ts: f.time,
+        features: feat,
+        label: f.rMultiple > 0 ? 1 : 0,
+        returnR: Math.max(-3, Math.min(4, f.rMultiple)),
+        source: 1,
+      });
+    }
   }
 
-  // 3) Contra-ejemplos de señales vetadas auto-etiquetadas (source = 2)
+  // 3) Contra-ejemplos reales etiquetados (source = 2)
   const counterRows: RawTrainingRow[] = [];
   for (let i = 0; i < counterExamples.length; i++) {
     const ce = counterExamples[i];
@@ -169,7 +224,6 @@ export function buildTrainingDataset(
     });
   }
 
-  // Combinar respetando Candado 1 (no permitir cámara de eco)
   rows.push(...anchorRows, ...fleetRows, ...counterRows);
   rows.sort((a, b) => a.ts - b.ts);
 
@@ -234,6 +288,13 @@ export function buildTrainingDataset(
     }
   }
 
+  // Detecta si las features de microestructura L2/CVD están ausentes (modo histórico OHLCV)
+  let liveL2Active = 0;
+  OHLCV_ABSENT_INDICES.forEach((idx) => {
+    if (featureMask[idx]) liveL2Active++;
+  });
+  const ohlcvOnly = liveL2Active < 2;
+
   return {
     builtAt: Date.now(),
     sampleCount,
@@ -251,5 +312,6 @@ export function buildTrainingDataset(
     returnsR,
     timestamps,
     sources,
+    ohlcvOnly,
   };
 }

@@ -2,6 +2,10 @@ import { recalibrateAllStrategies } from './bayesianCalibration.ts';
 import { auditStoredFleetFills } from './cortexForensic.ts';
 import { buildTrainingDataset } from './datasetBuilder.ts';
 import type { GhostValidator } from './ghostValidator.ts';
+import {
+  computeUnifiedFillMetrics,
+  reconstructAndAttributeTrades,
+} from './realMetricsEngine.ts';
 import { sealBrainPackage } from './releaseCrypto.ts';
 import { STRATEGY_REGISTRY } from './strategies/registry.ts';
 import type {
@@ -43,7 +47,7 @@ export class CircularOrchestrator {
   private callbacks: OrchestratorCallbacks;
   private runningCycle = false;
 
-  constructor(callbacks: OrchestratorCallbacks = {}) {
+  constructor(callbacks: OrchestratorCallbacks = {}, initialAgents?: OrchestratorAgentStatus[]) {
     this.callbacks = callbacks;
     this.agents = [
       {
@@ -127,6 +131,13 @@ export class CircularOrchestrator {
         detail: 'Listo para sellar revisiones',
       },
     ];
+    if (Array.isArray(initialAgents) && initialAgents.length > 0) {
+      const byId = new Map(initialAgents.map((a) => [a.agentId, a]));
+      this.agents = this.agents.map((def) => {
+        const saved = byId.get(def.agentId);
+        return saved ? { ...def, state: saved.state, lastRunAt: saved.lastRunAt, lastDurationMs: saved.lastDurationMs, detail: saved.detail } : def;
+      });
+    }
   }
 
   public getAgents(): OrchestratorAgentStatus[] {
@@ -203,45 +214,82 @@ export class CircularOrchestrator {
       this.callbacks.onProgress?.('HARVEST', 8, 'Sincronizando histórico incremental Hyperliquid…');
       onRequestIncrementalHarvest?.();
 
-      // Paso 2: Agente 04 — Auditoría Forense CÓRTEX
-      this.setAgent('AGENT-04', 'RUNNING', 'Auditando fills saneados y cuarentena…');
+      // Paso 2: Agente 04 — Auditoría Forense CÓRTEX + Emparejamiento real Open/Close
+      this.setAgent('AGENT-04', 'RUNNING', 'Auditando fills saneados, pares Open/Close y cuarentena…');
       const t4 = performance.now();
-      const forensic = await auditStoredFleetFills();
+      const [baseForensic, candles15m, candles5m, candles1m, fundingHistory, fleetFills, storedCe] =
+        await Promise.all([
+          auditStoredFleetFills(),
+          getAllCandles('15m', 15000),
+          getAllCandles('5m', 8000),
+          getAllCandles('1m', 4000),
+          getFundingHistory(undefined, 5000),
+          getFleetFills(3000),
+          getCounterExamples(1000),
+        ]);
+
+      const unified = computeUnifiedFillMetrics(fleetFills);
+      const attribution = reconstructAndAttributeTrades(
+        unified.pairedTrades,
+        candles15m,
+        candles5m,
+        candles1m,
+        fundingHistory,
+      );
+
+      // Persistir contra-ejemplos reconstruidos desde trades reales + observador L2 en vivo
+      const liveCe = ghostValidator.getLabeledCounterExamples();
+      const toPersistCe = [...attribution.counterExamples, ...liveCe];
+      if (toPersistCe.length > 0) {
+        await upsertCounterExamples(toPersistCe);
+      }
+
+      // Fusionar métricas unificadas y atribución de las 56 estrategias
+      const mergedByStrategy = { ...baseForensic.byStrategy, ...attribution.byStrategy };
+      const forensic = {
+        ...baseForensic,
+        avgHoldDurationMs: unified.holdP50Sec * 1000,
+        netPnlUsdc: unified.netPnlUsdc,
+        expectancyR: unified.expectancyR,
+        profitFactor: unified.profitFactor,
+        byStrategy: mergedByStrategy,
+      };
+
       this.setAgent(
         'AGENT-04',
         forensic.quarantined > 0 ? 'WARN' : 'OK',
-        `${forensic.accepted} aceptados · ${forensic.quarantined} cuarentena · fillRate ${(forensic.fillRate * 100).toFixed(0)}%`,
+        `${forensic.accepted} fills · ${unified.pairedTradesCount} pares · ${attribution.counterExampleCount} contra-ej. · PF ${unified.profitFactor.toFixed(2)}`,
         performance.now() - t4,
       );
       await this.log(
         'AGENT-04',
         'INFO',
-        `Auditoría completada: ${forensic.accepted} fills, ${forensic.deduplicated} dedup, ${forensic.quarantined} en cuarentena.`,
+        `Auditoría real: ${unified.pairedTradesCount} trades cerrados, ${attribution.counterExampleCount} CONTRA_EJEMPLO, ${attribution.positiveCount} POSITIVO, ${Object.keys(attribution.byStrategy).length} estrategias atribuidas.`,
       );
 
-      // Persistir contra-ejemplos observados en el feed real de Hyperliquid
-      const liveCe = ghostValidator.getLabeledCounterExamples();
-      if (liveCe.length > 0) {
-        await upsertCounterExamples(liveCe);
-      }
-
       // Paso 3: Agente 05 — Dataset + Candado 1 (anti-cámara de eco)
-      this.callbacks.onProgress?.('DATASET', 25, 'Ensamblando dataset con ancla histórica + contra-ejemplos…');
+      this.callbacks.onProgress?.('DATASET', 25, 'Ensamblando dataset con ancla histórica 15m/5m/1m + contra-ejemplos reales…');
       this.setAgent('AGENT-05', 'RUNNING', 'Construyendo matrices Float64Array…');
       const t5 = performance.now();
-      const [candles1m, fundingHistory, fleetFills, storedCe] = await Promise.all([
-        getAllCandles('1m', 2000),
-        getFundingHistory(undefined, 600),
-        getFleetFills(2000),
-        getCounterExamples(600),
-      ]);
+
+      // Deduplicar contra-ejemplos almacenados + recién reconstruidos
+      const ceMap = new Map<string, (typeof storedCe)[number]>();
+      for (const c of storedCe) ceMap.set(c.id, c);
+      for (const c of toPersistCe) ceMap.set(c.id, c);
+      const mergedCe = Array.from(ceMap.values());
 
       const dataset = buildTrainingDataset(
         candles1m,
         fundingHistory,
         fleetFills,
-        storedCe,
+        mergedCe,
         currentChampion.quantConfig,
+        4,
+        {
+          candles5m,
+          candles15m,
+          attributedTrades: attribution.attributedTrades,
+        },
       );
 
       const anchorPct = (dataset.historicalAnchorRatio * 100).toFixed(1);
@@ -284,7 +332,7 @@ export class CircularOrchestrator {
         };
       }
 
-      // Paso 4: Calibración Integral Bayesiana estrictamente sobre datos reales
+      // Paso 4: Calibración Integral Bayesiana estrictamente sobre las 56 estrategias atribuidas
       const recalibratedWeights = recalibrateAllStrategies(
         currentChampion.strategyWeights,
         forensic,
@@ -296,7 +344,7 @@ export class CircularOrchestrator {
         strategyWeights: recalibratedWeights,
       };
 
-      const strategyMetrics = Object.entries(forensic.byStrategy).map(([id, st]) => ({
+      const strategyMetrics = Object.entries(attribution.byStrategy).map(([id, st]) => ({
         id,
         trades: st.trades,
         expectancyR: st.expectancyR,
@@ -438,6 +486,7 @@ export class CircularOrchestrator {
         featureMask: dataset.featureMask,
         strategyCount: STRATEGY_REGISTRY.length,
         strategyMetrics,
+        ohlcvOnly: dataset.ohlcvOnly,
       };
       worker.postMessage(payload, [
         dataset.featuresFlat.buffer,

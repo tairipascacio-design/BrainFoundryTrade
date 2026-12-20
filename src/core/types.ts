@@ -458,7 +458,8 @@ export type WorkerInMessage =
   | { type: 'STOP' }
   | { type: 'ROTATE_SYMBOLS'; symbols: string[] }
   | { type: 'REQUEST_USER_FILLS'; user: string; startTime: number }
-  | { type: 'REQUEST_CANDLE_BACKFILL'; symbol: string; interval: CandleInterval; bars: number };
+  | { type: 'REQUEST_CANDLE_BACKFILL'; symbol: string; interval: CandleInterval; bars: number }
+  | { type: 'REQUEST_FUNDING_BACKFILL'; symbol: string; days?: number };
 
 export type WorkerOutMessage =
   | {
@@ -598,6 +599,7 @@ export interface DatasetBuildResult {
   returnsR: Float64Array; // múltiplo R neto de fees y slippage
   timestamps: Float64Array; // orden temporal estricto para Walk-Forward
   sources: Uint8Array; // 0 = anchor, 1 = fleet, 2 = counter-example
+  ohlcvOnly?: boolean;
 }
 
 export interface StressTestResult {
@@ -616,9 +618,13 @@ export interface OosSplitMetric {
   fold: number;
   trainSamples: number;
   testSamples: number;
+  executedTrades?: number;
+  lowSample?: boolean;
+  sampleStatus?: 'OK' | 'LOW_SAMPLE';
   expectancyR: number;
-  profitFactor: number;
-  sharpeRatio: number;
+  profitFactor: number | null;
+  sharpeRatio: number | null;
+  deflatedSharpe?: number | null;
   winRate: number;
 }
 
@@ -732,6 +738,7 @@ export type TrainerWorkerInMessage = {
   learningRate?: number;
   epochs?: number;
   l2Lambda?: number;
+  ohlcvOnly?: boolean;
 };
 
 export type TrainerWorkerOutMessage =
@@ -812,5 +819,15 @@ export interface ClearinghouseStateSummary {
 
 export interface MasterAccountSettings {
   address: string;
+  updatedAt: number;
+}
+
+export interface PersistedGlobalState {
+  masterAddress: string;
+  clearinghouse: ClearinghouseStateSummary | null;
+  orchestratorAgents: OrchestratorAgentStatus[];
+  lastForensic: ForensicAuditSummary | null;
+  lastAccountSyncAt: number;
+  lastArchiveSyncAt: number;
   updatedAt: number;
 }

@@ -23,6 +23,7 @@ import {
 
 interface FleetDistroTabProps {
   champion: TugBrainPackage;
+  challenger?: TugBrainPackage | null;
   fleetBots: FleetBotDestination[];
   relaySettings: RelaySettings | null;
   orchestratorAgents: OrchestratorAgentStatus[];
@@ -47,6 +48,7 @@ function isValidHttpUrl(raw: string): boolean {
 
 export const FleetDistroTab: React.FC<FleetDistroTabProps> = ({
   champion,
+  challenger = null,
   fleetBots,
   relaySettings,
   orchestratorAgents,
@@ -80,7 +82,14 @@ export const FleetDistroTab: React.FC<FleetDistroTabProps> = ({
     }
   }, [relaySettings]);
 
-  const jsonPreview = useMemo(() => JSON.stringify(champion, null, 2), [champion]);
+  const exportPkg = useMemo(() => {
+    if (challenger && (!champion.redTeamReport || challenger.revision >= champion.revision)) {
+      return challenger;
+    }
+    return champion;
+  }, [champion, challenger]);
+
+  const jsonPreview = useMemo(() => JSON.stringify(exportPkg, null, 2), [exportPkg]);
 
   const filteredLogs = useMemo(
     () =>
@@ -138,7 +147,7 @@ export const FleetDistroTab: React.FC<FleetDistroTabProps> = ({
   };
 
   const handleVerifySha = async () => {
-    const res = await verifyBrainPackage(champion, hmacSecret.trim() || undefined);
+    const res = await verifyBrainPackage(exportPkg, hmacSecret.trim() || undefined);
     setShaStatus({ valid: res.valid, reason: res.reason });
   };
 
@@ -193,11 +202,11 @@ await sdk.stageLatestFromRelay();`;
     try {
       const bodyStr = JSON.stringify({
         fileName: 'tug777-core.tugbrain.json',
-        brainId: champion.brainId,
-        revision: champion.revision,
-        sha256: champion.sha256,
-        hmacSignature: champion.hmacSignature,
-        brain: champion,
+        brainId: exportPkg.brainId,
+        revision: exportPkg.revision,
+        sha256: exportPkg.sha256,
+        hmacSignature: exportPkg.hmacSignature,
+        brain: exportPkg,
       });
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -319,10 +328,10 @@ await sdk.stageLatestFromRelay();`;
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1C222B] pb-2.5">
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                Paquete tug777-core.tugbrain.json (v{champion.revision})
+                Paquete tug777-core.tugbrain.json (v{exportPkg.revision})
               </h2>
               <p className="text-[11px] font-mono text-slate-400 mt-0.5 break-all">
-                SHA-256: {champion.sha256}
+                SHA-256: {exportPkg.sha256}
               </p>
             </div>
             <button

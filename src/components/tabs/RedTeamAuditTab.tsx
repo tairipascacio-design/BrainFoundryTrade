@@ -181,15 +181,29 @@ export const RedTeamAuditTab: React.FC<RedTeamAuditTabProps> = ({
                 ) : (
                   rt.oosSplits.map((s) => (
                     <tr key={s.fold}>
-                      <td className="py-1.5 pr-3 text-slate-300">Fold #{s.fold}</td>
+                      <td className="py-1.5 pr-3 text-slate-300">
+                        Fold #{s.fold}
+                        {s.lowSample && (
+                          <span className="ml-2 text-[10px] text-[#C8A24A]">LOW_SAMPLE</span>
+                        )}
+                      </td>
                       <td className="py-1.5 px-2 text-right text-slate-400">{s.trainSamples}</td>
-                      <td className="py-1.5 px-2 text-right text-slate-300">{s.testSamples}</td>
+                      <td className="py-1.5 px-2 text-right text-slate-300">
+                        {s.testSamples}
+                        {typeof s.executedTrades === 'number' && (
+                          <span className="ml-1 text-[10px] text-slate-500">({s.executedTrades} tr)</span>
+                        )}
+                      </td>
                       <td className={`py-1.5 px-2 text-right ${s.expectancyR >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'}`}>
                         {s.expectancyR >= 0 ? '+' : ''}
                         {s.expectancyR.toFixed(3)}R
                       </td>
-                      <td className="py-1.5 px-2 text-right text-slate-200">{s.profitFactor.toFixed(2)}</td>
-                      <td className="py-1.5 px-2 text-right text-slate-200">{s.sharpeRatio.toFixed(2)}</td>
+                      <td className="py-1.5 px-2 text-right text-slate-200">
+                        {s.profitFactor === null ? '—' : s.profitFactor.toFixed(2)}
+                      </td>
+                      <td className="py-1.5 px-2 text-right text-slate-200">
+                        {s.sharpeRatio === null ? '—' : s.sharpeRatio.toFixed(2)}
+                      </td>
                       <td className="py-1.5 pl-2 text-right text-slate-300">{(s.winRate * 100).toFixed(1)}%</td>
                     </tr>
                   ))

@@ -10,13 +10,17 @@ import type {
   ArchiveSymbolStat,
   CandleBar,
   CandleInterval,
+  ClearinghouseStateSummary,
   CorpusEntry,
   CounterExampleRecord,
   CustomStrategyRule,
   FleetBotDestination,
   FleetFillRecord,
+  ForensicAuditSummary,
   FundingHistoryEntry,
   GhostSignalRecord,
+  OrchestratorAgentStatus,
+  PersistedGlobalState,
   QuarantineRecord,
   RelaySettings,
   StoreCounts,
@@ -655,32 +659,148 @@ export async function clearBrainHeroImage(): Promise<void> {
 }
 
 const MASTER_ADDRESS_SETTING_KEY = 'hl_master_address';
+const GLOBAL_STATE_SETTING_KEY = 'tug777_global_state';
+const GLOBAL_STATE_LS_KEY = 'tug777_global_state_v1';
+
+function readLocalStateMirror(): Partial<PersistedGlobalState> | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(GLOBAL_STATE_LS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Partial<PersistedGlobalState>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalStateMirror(partial: Partial<PersistedGlobalState>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const current = readLocalStateMirror() ?? {};
+    const merged: PersistedGlobalState = {
+      masterAddress: partial.masterAddress ?? current.masterAddress ?? '',
+      clearinghouse: partial.clearinghouse !== undefined ? partial.clearinghouse : (current.clearinghouse ?? null),
+      orchestratorAgents: partial.orchestratorAgents ?? current.orchestratorAgents ?? [],
+      lastForensic: partial.lastForensic !== undefined ? partial.lastForensic : (current.lastForensic ?? null),
+      lastAccountSyncAt: partial.lastAccountSyncAt ?? current.lastAccountSyncAt ?? 0,
+      lastArchiveSyncAt: partial.lastArchiveSyncAt ?? current.lastArchiveSyncAt ?? 0,
+      updatedAt: Date.now(),
+    };
+    localStorage.setItem(GLOBAL_STATE_LS_KEY, JSON.stringify(merged));
+  } catch {
+    // Ignore localStorage quota/privacy errors
+  }
+}
+
+export function loadGlobalStateSync(): Partial<PersistedGlobalState> | null {
+  return readLocalStateMirror();
+}
+
+export async function saveGlobalState(partial: Partial<PersistedGlobalState>): Promise<void> {
+  writeLocalStateMirror(partial);
+  const db = await openFoundryDb();
+  const rTx = db.transaction('app_settings', 'readonly');
+  const existingRow = (await reqToPromise(rTx.objectStore('app_settings').get(GLOBAL_STATE_SETTING_KEY))) as
+    | { key: string; value?: Partial<PersistedGlobalState> }
+    | undefined;
+  await txDone(rTx);
+
+  const prev = existingRow?.value ?? {};
+  const merged: PersistedGlobalState = {
+    masterAddress: partial.masterAddress ?? prev.masterAddress ?? '',
+    clearinghouse: partial.clearinghouse !== undefined ? partial.clearinghouse : (prev.clearinghouse ?? null),
+    orchestratorAgents: partial.orchestratorAgents ?? prev.orchestratorAgents ?? [],
+    lastForensic: partial.lastForensic !== undefined ? partial.lastForensic : (prev.lastForensic ?? null),
+    lastAccountSyncAt: partial.lastAccountSyncAt ?? prev.lastAccountSyncAt ?? 0,
+    lastArchiveSyncAt: partial.lastArchiveSyncAt ?? prev.lastArchiveSyncAt ?? 0,
+    updatedAt: Date.now(),
+  };
+
+  const wTx = db.transaction('app_settings', 'readwrite');
+  wTx.objectStore('app_settings').put({ key: GLOBAL_STATE_SETTING_KEY, value: merged });
+  if (partial.masterAddress !== undefined) {
+    wTx.objectStore('app_settings').put({
+      key: MASTER_ADDRESS_SETTING_KEY,
+      value: { address: partial.masterAddress.trim(), updatedAt: Date.now() },
+    });
+  }
+  await txDone(wTx);
+}
+
+export async function loadGlobalState(): Promise<PersistedGlobalState> {
+  const ls = readLocalStateMirror();
+  const db = await openFoundryDb();
+  const tx = db.transaction('app_settings', 'readonly');
+  const [globalRow, addrRow] = (await Promise.all([
+    reqToPromise(tx.objectStore('app_settings').get(GLOBAL_STATE_SETTING_KEY)),
+    reqToPromise(tx.objectStore('app_settings').get(MASTER_ADDRESS_SETTING_KEY)),
+  ])) as [
+    { key: string; value?: Partial<PersistedGlobalState> } | undefined,
+    { key: string; value?: { address?: string } } | undefined,
+  ];
+  await txDone(tx);
+
+  const idb = globalRow?.value;
+  const masterAddress = (
+    idb?.masterAddress ||
+    addrRow?.value?.address ||
+    ls?.masterAddress ||
+    ''
+  ).trim();
+
+  const merged: PersistedGlobalState = {
+    masterAddress,
+    clearinghouse: (idb?.clearinghouse ?? ls?.clearinghouse ?? null) as ClearinghouseStateSummary | null,
+    orchestratorAgents: (
+      Array.isArray(idb?.orchestratorAgents) && idb.orchestratorAgents.length > 0
+        ? idb.orchestratorAgents
+        : Array.isArray(ls?.orchestratorAgents)
+          ? ls.orchestratorAgents
+          : []
+    ) as OrchestratorAgentStatus[],
+    lastForensic: (idb?.lastForensic ?? ls?.lastForensic ?? null) as ForensicAuditSummary | null,
+    lastAccountSyncAt: idb?.lastAccountSyncAt ?? ls?.lastAccountSyncAt ?? 0,
+    lastArchiveSyncAt: idb?.lastArchiveSyncAt ?? ls?.lastArchiveSyncAt ?? 0,
+    updatedAt: Math.max(idb?.updatedAt ?? 0, ls?.updatedAt ?? 0),
+  };
+
+  writeLocalStateMirror(merged);
+  return merged;
+}
 
 export async function saveMasterAddress(address: string): Promise<void> {
   const clean = address.trim();
-  const db = await openFoundryDb();
-  const tx = db.transaction('app_settings', 'readwrite');
-  tx.objectStore('app_settings').put({
-    key: MASTER_ADDRESS_SETTING_KEY,
-    value: { address: clean, updatedAt: Date.now() },
-  });
-  await txDone(tx);
+  await saveGlobalState({ masterAddress: clean });
 }
 
 export async function loadMasterAddress(): Promise<string> {
-  const db = await openFoundryDb();
-  const tx = db.transaction('app_settings', 'readonly');
-  const row = (await reqToPromise(tx.objectStore('app_settings').get(MASTER_ADDRESS_SETTING_KEY))) as
-    | { key: string; value?: { address?: string } }
-    | undefined;
-  await txDone(tx);
-  return typeof row?.value?.address === 'string' ? row.value.address.trim() : '';
+  const gs = await loadGlobalState();
+  return gs.masterAddress;
 }
 
 export async function clearMasterAddress(): Promise<void> {
+  writeLocalStateMirror({ masterAddress: '', clearinghouse: null, lastAccountSyncAt: 0 });
   const db = await openFoundryDb();
   const tx = db.transaction('app_settings', 'readwrite');
   tx.objectStore('app_settings').delete(MASTER_ADDRESS_SETTING_KEY);
+  const gReq = tx.objectStore('app_settings').get(GLOBAL_STATE_SETTING_KEY);
+  gReq.onsuccess = () => {
+    const row = gReq.result as { key: string; value?: Partial<PersistedGlobalState> } | undefined;
+    if (row?.value) {
+      tx.objectStore('app_settings').put({
+        key: GLOBAL_STATE_SETTING_KEY,
+        value: {
+          ...row.value,
+          masterAddress: '',
+          clearinghouse: null,
+          lastAccountSyncAt: 0,
+          updatedAt: Date.now(),
+        },
+      });
+    }
+  };
   await txDone(tx);
 }
+
 

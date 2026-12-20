@@ -755,32 +755,41 @@ function enqueueMetaAndAssetCtxs(symbols: string[]): void {
   });
 }
 
-function enqueueFundingHistory(symbol: string): void {
+function enqueueFundingHistory(symbol: string, days = 14): void {
+  const cleanCoin = symbol.trim();
+  if (!cleanCoin) return;
   const endTime = Date.now();
-  const startTime = endTime - 48 * 3_600_000;
+  const startTime = endTime - Math.max(1, days) * 86_400_000;
   restQueue.enqueue(
-    `fundingHistory:${symbol}`,
-    { type: 'fundingHistory', coin: symbol, startTime, endTime },
+    `fundingHistory:${cleanCoin}:${days}d`,
+    { type: 'fundingHistory', coin: cleanCoin, startTime, endTime },
     (data) => {
-      if (!Array.isArray(data)) return;
+      if (!Array.isArray(data)) {
+        makeLog('AGENT-02', 'WARN', `fundingHistory sin arreglo para ${cleanCoin}.`);
+        return;
+      }
       const entries: FundingHistoryEntry[] = [];
-      const st = getOrCreateState(symbol);
+      const st = getOrCreateState(cleanCoin);
       const rates: number[] = [];
       for (let i = 0; i < data.length; i++) {
         const row = data[i] as Record<string, unknown>;
         const rate = toNum(row.fundingRate);
+        const ts = toNum(row.time);
+        if (ts <= 0) continue;
         rates.push(rate);
         entries.push({
-          coin: typeof row.coin === 'string' ? row.coin : symbol,
+          coin: typeof row.coin === 'string' && row.coin ? row.coin : cleanCoin,
           fundingRate: rate,
           premium: toNum(row.premium),
-          time: toNum(row.time),
+          time: ts,
         });
       }
-      st.fundingHistory = rates.slice(-48);
+      st.fundingHistory = rates.slice(-72);
       if (entries.length > 0) {
-        emit({ type: 'FUNDING_HISTORY_BATCH', symbol, entries });
-        dirtySymbols.add(symbol);
+        emit({ type: 'FUNDING_HISTORY_BATCH', symbol: cleanCoin, entries });
+        dirtySymbols.add(cleanCoin);
+      } else {
+        makeLog('AGENT-02', 'INFO', `fundingHistory vacío para ${cleanCoin} (${days}d).`);
       }
     },
   );
@@ -789,10 +798,11 @@ function enqueueFundingHistory(symbol: string): void {
 function enqueueInitialHarvest(symbols: string[]): void {
   enqueueMetaAndAssetCtxs(symbols);
   for (const sym of symbols) {
-    enqueueCandleBackfill(sym, '1m', 220);
-    enqueueCandleBackfill(sym, '5m', 90);
-    enqueueCandleBackfill(sym, '15m', 96);
-    enqueueFundingHistory(sym);
+    enqueueCandleBackfill(sym, '1m', 240);
+    enqueueCandleBackfill(sym, '5m', 288);
+    enqueueCandleBackfill(sym, '15m', 1344);
+    enqueueCandleBackfill(sym, '1h', 336);
+    enqueueFundingHistory(sym, 14);
   }
 }
 
@@ -956,6 +966,9 @@ workerScope.onmessage = (ev: MessageEvent<WorkerInMessage>) => {
       break;
     case 'REQUEST_CANDLE_BACKFILL':
       enqueueCandleBackfill(msg.symbol, msg.interval, msg.bars);
+      break;
+    case 'REQUEST_FUNDING_BACKFILL':
+      enqueueFundingHistory(msg.symbol, msg.days ?? 14);
       break;
     case 'REQUEST_USER_FILLS':
       restQueue.enqueue(
