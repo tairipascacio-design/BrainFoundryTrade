@@ -1,0 +1,186 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #04060a;
+    color: #e6ebf2;
+    font-family: var(--font-sans);
+    letter-spacing: 0.01em;
+    overflow-x: hidden;
+  }
+
+  * {
+    border-color: #1c222b;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Chasis Obsidiana + Micro-Carbono en CSS puro */
+.stealth-panel {
+  position: relative;
+  background-color: rgba(11, 14, 19, 0.88);
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.018) 0px,
+    rgba(255, 255, 255, 0.018) 1px,
+    transparent 1px,
+    transparent 5px
+  );
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  border: 1px solid #1c222b;
+  border-radius: 2px;
+}
+
+.stealth-subpanel {
+  background-color: rgba(4, 6, 10, 0.72);
+  border: 1px solid #1c222b;
+  border-radius: 2px;
+}
+
+/* Micro-escuadras metálicas de mira (6px) en las 4 esquinas en latón anodizado */
+.reticle-corners::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  border-radius: 2px;
+  background:
+    linear-gradient(#c8a24a, #c8a24a) left top / 6px 1px no-repeat,
+    linear-gradient(#c8a24a, #c8a24a) left top / 1px 6px no-repeat,
+    linear-gradient(#c8a24a, #c8a24a) right top / 6px 1px no-repeat,
+    linear-gradient(#c8a24a, #c8a24a) right top / 1px 6px no-repeat,
+    linear-gradient(#c8a24a, #c8a24a) left bottom / 6px 1px no-repeat,
+    linear-gradient(#c8a24a, #c8a24a) left bottom / 1px 6px no-repeat,
+    linear-gradient(#c8a24a, #c8a24a) right bottom / 6px 1px no-repeat,
+    linear-gradient(#c8a24a, #c8a24a) right bottom / 1px 6px no-repeat;
+  z-index: 2;
+}
+
+/* Sello diagonal técnico tipo stencil */
+.stencil-stamp {
+  transform: rotate(-6deg);
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+/* Atmósfera viva por régimen (CAOS pulso lento) */
+@keyframes chaos-breathe {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.regime-chaos-pulse {
+  animation: chaos-breathe 2.6s ease-in-out infinite;
+}
+
+/* Bus óptico de los 8 agentes durante el Ciclo Circular */
+@keyframes bus-pulse-travel {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(350%);
+    opacity: 0;
+  }
+}
+
+.optical-bus-pulse {
+  animation: bus-pulse-travel 1.6s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Micro-destello sutil de 120ms cuando cambia un valor numérico clave */
+@keyframes value-flash {
+  0% {
+    filter: brightness(1.55);
+  }
+  100% {
+    filter: brightness(1);
+  }
+}
+
+.value-flash {
+  animation: value-flash 120ms ease-out;
+}
+
+/* Entrada de toast táctico */
+@keyframes toast-in {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.toast-enter {
+  animation: toast-in 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Respiración sutil para la imagen real del cerebro holográfico */
+@keyframes brain-hero-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    filter: brightness(0.98) saturate(1.02);
+  }
+  50% {
+    transform: scale(1.022);
+    filter: brightness(1.09) saturate(1.12);
+  }
+}
+
+.brain-hero-breathe {
+  animation: brain-hero-breathe 6.4s ease-in-out infinite;
+  will-change: transform, filter;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .regime-chaos-pulse,
+  .optical-bus-pulse,
+  .value-flash,
+  .toast-enter,
+  .brain-hero-breathe {
+    animation: none !important;
+  }
+}
+
+/* Scrollbar sutil de precisión */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #04060a;
+}
+::-webkit-scrollbar-thumb {
+  background: #1c222b;
+  border-radius: 2px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2c3645;
+}
